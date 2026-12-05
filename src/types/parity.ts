@@ -1,0 +1,69 @@
+export type ParityStatus = 'WIN' | 'PARITY' | 'DISPARITY' | 'SOLD_OUT';
+
+export interface OtaRate {
+  otaName: string;
+  price: number;
+  currency: string;
+  isOfficialSite?: boolean;
+  freeCancellation?: boolean;
+  breakfastIncluded?: boolean;
+  bookingUrl?: string;
+}
+
+export interface HotelPortfolioItem {
+  id: string;
+  name: string;
+  city: string;
+  propertyToken?: string;
+  whatsappNumber?: string;
+}
+
+export interface HotelParityResult {
+  hotelId: string;
+  hotelName: string;
+  city: string;
+  checkIn: string;
+  checkOut: string;
+  propertyToken?: string;
+  googleHotelsUrl: string;
+  rates: OtaRate[];
+  tiketPrice: number | null;
+  cheapestCompetitor: {
+    otaName: string;
+    price: number;
+    bookingUrl?: string;
+  } | null;
+  gapAmount: number | null; // Positive means Tiket.com is more expensive
+  gapPercent: number | null;
+  status: ParityStatus;
+  source: 'rpc' | 'html_fallback' | 'cache' | 'error';
+  cached: boolean;
+  fetchedAt: string;
+  error?: string;
+}
+
+export interface ParitySummary {
+  totalHotels: number;
+  syncedHotels: number;
+  winCount: number;
+  parityCount: number;
+  disparityCount: number;
+  soldOutCount: number;
+  winParityPercent: number;
+  averageGapPercent: number;
+}
+
+export interface HotelScreenshotResult {
+  hotelId: string;
+  hotelName: string;
+  city: string;
+  checkIn: string;
+  checkOut: string;
+  propertyToken?: string;
+  googleHotelsUrl: string;
+  imageDataUrl: string;
+  mimeType: 'image/png';
+  capturedAt: string;
+  cached: boolean;
+  captureMode?: 'live_browser' | 'live_rate_sheet';
+}

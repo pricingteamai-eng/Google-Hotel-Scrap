@@ -1,0 +1,6 @@
+{
+  "name": "Tiket.com Hotel Rate Parity Dashboard",
+  "description": "Real-time hotel rate parity monitoring dashboard for Tiket.com Account Managers using live Google Hotels pricing.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
