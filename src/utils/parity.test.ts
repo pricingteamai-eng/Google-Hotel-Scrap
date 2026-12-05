@@ -3,19 +3,46 @@ import assert from 'node:assert/strict';
 import {
   addDaysToIsoDate,
   buildSyncTasks,
+  buildWaveSyncTasks,
   buildWhatsAppUrl,
   calculateParityMetrics,
+  compute429BackoffMs,
+  computeCityCounts,
   computeParitySummary,
+  computeRandomJitterMs,
+  extractEntityIdFromInput,
+  filterHotelsPortfolio,
   formatCompactIDR,
   generateHotelReportMessage,
   getDefaultDateRange,
+  getHorizonOffset,
   getHorizonWindows,
+  getHotelEntityId,
   getJakartaDateString,
+  getTieredCacheTtlMs,
+  isResultFresh,
   isSafeHttpUrl,
   makeResultKey,
+  normalizeHotelItem,
+  paginateList,
   parseBulkHotelsInput,
   prunePastResults,
+  TIER_1_TTL_MS,
+  TIER_2_TTL_MS,
+  TIER_3_TTL_MS,
 } from './parity.ts';
+import {
+  exportHotelsToCsv,
+  exportHotelsToJson,
+  mergeImportedHotels,
+  parseCsvHotels,
+  parseJsonHotels,
+} from './portfolioIo.ts';
+import {
+  loadStoredHotels,
+  saveResultsToStorage,
+  type StorageLike,
+} from './storage.ts';
 import {
   generateMultiDateEmailHtml,
   generateMultiDateEmailPlainText,
@@ -429,3 +456,244 @@ test('multi-date WA and Rich Email HTML builders include all losing dates, links
   assert.ok(emailHtml.includes('data:image/png;base64,iVBORw0KGgo='));
   assert.ok(emailHtml.includes('ChgTwo/prices'));
 });
+
+test('Tiered Cache TTL returns 2h for H0-H+3, 6h for H+4-H+14, and 18h for H+15-H+30', () => {
+  assert.equal(getHorizonOffset('2026-12-05', '2026-12-05'), 0);
+  assert.equal(getHorizonOffset('2026-12-19', '2026-12-05'), 14);
+  assert.equal(getHorizonOffset('2027-01-04', '2026-12-05'), 30);
+
+  assert.equal(getTieredCacheTtlMs(0), TIER_1_TTL_MS);
+  assert.equal(getTieredCacheTtlMs(3), TIER_1_TTL_MS);
+  assert.equal(getTieredCacheTtlMs(4), TIER_2_TTL_MS);
+  assert.equal(getTieredCacheTtlMs(14), TIER_2_TTL_MS);
+  assert.equal(getTieredCacheTtlMs(15), TIER_3_TTL_MS);
+  assert.equal(getTieredCacheTtlMs(30), TIER_3_TTL_MS);
+
+  const now = Date.parse('2026-12-05T10:00:00.000Z');
+  const freshH1: HotelParityResult = {
+    hotelId: 'h1',
+    hotelName: 'Hotel A',
+    city: 'Bogor',
+    checkIn: '2026-12-06',
+    checkOut: '2026-12-07',
+    googleHotelsUrl: 'https://www.google.com/travel/search',
+    rates: [],
+    tiketPrice: 500000,
+    cheapestCompetitor: null,
+    gapAmount: null,
+    gapPercent: null,
+    status: 'WIN',
+    source: 'rpc',
+    cached: false,
+    fetchedAt: new Date(now - 60 * 60 * 1000).toISOString(), // 1h ago
+  };
+  assert.equal(isResultFresh(freshH1, 1, now), true); // < 2h
+  const staleH1 = { ...freshH1, fetchedAt: new Date(now - 3 * 60 * 60 * 1000).toISOString() };
+  assert.equal(isResultFresh(staleH1, 1, now), false); // > 2h
+  assert.equal(isResultFresh(staleH1, 10, now), true); // H+10 is 6h TTL
+  assert.equal(isResultFresh({ ...freshH1, source: 'error', error: 'HTTP 429' }, 1, now), false);
+});
+
+test('buildWaveSyncTasks prioritizes Wave 1 (H0-H+6) before Wave 2 (H+7-H+30) and skips fresh cache', () => {
+  const windows = getHorizonWindows('2026-12-05');
+  const hotels: HotelPortfolioItem[] = [
+    { id: 'h1', name: 'Hotel 1', city: 'Bogor', entityId: 'ChgHotelOne12345' },
+    { id: 'h2', name: 'Hotel 2', city: 'Bandung', entityId: 'ChgHotelTwo12345' },
+  ];
+  const now = Date.parse('2026-12-05T10:00:00.000Z');
+  const h0Key = makeResultKey('h1', windows[0].checkIn, windows[0].checkOut);
+  const cachedResults: Record<string, HotelParityResult> = {
+    [h0Key]: {
+      hotelId: 'h1',
+      hotelName: 'Hotel 1',
+      city: 'Bogor',
+      checkIn: windows[0].checkIn,
+      checkOut: windows[0].checkOut,
+      googleHotelsUrl: 'https://www.google.com/travel/search',
+      rates: [],
+      tiketPrice: 600000,
+      cheapestCompetitor: null,
+      gapAmount: null,
+      gapPercent: null,
+      status: 'WIN',
+      source: 'rpc',
+      cached: false,
+      fetchedAt: new Date(now - 10 * 60 * 1000).toISOString(), // 10m ago -> fresh!
+    },
+  };
+
+  const { tasks, skippedFreshCount } = buildWaveSyncTasks({
+    hotels,
+    horizons: windows,
+    activeCheckIn: windows[0].checkIn,
+    activeCheckOut: windows[0].checkOut,
+    resultsByKey: cachedResults,
+    forceRefresh: false,
+    nowMs: now,
+  });
+
+  assert.equal(skippedFreshCount, 1);
+  assert.equal(tasks.length, 61);
+  const firstWave2Idx = tasks.findIndex((t) => t.wave === 2);
+  const lastWave1Idx = tasks.map((t) => t.wave).lastIndexOf(1);
+  assert.ok(lastWave1Idx < firstWave2Idx, 'All Wave 1 (H0-H+6) tasks must precede Wave 2 (H+7-H+30)');
+  assert.equal(tasks[0].hotel.id, 'h2');
+  assert.equal(tasks[0].offset, 0);
+  assert.equal(tasks[firstWave2Idx].offset, 7);
+});
+
+test('Anti-429 random jitter stays within 1500-3000ms and exponential backoff scales properly', () => {
+  assert.equal(computeRandomJitterMs(1500, 3000, () => 0), 1500);
+  assert.equal(computeRandomJitterMs(1500, 3000, () => 1), 3000);
+  assert.equal(computeRandomJitterMs(1500, 3000, () => 0.5), 2250);
+
+  const b0 = compute429BackoffMs(0, 4000, 32000, () => 0);
+  const b1 = compute429BackoffMs(1, 4000, 32000, () => 0);
+  const b2 = compute429BackoffMs(2, 4000, 32000, () => 0);
+  assert.equal(b0, 4000);
+  assert.equal(b1, 8000);
+  assert.equal(b2, 16000);
+});
+
+test('entityId extraction, migration from propertyToken, and CSV/JSON import/export handle 100+ hotels', () => {
+  assert.equal(
+    extractEntityIdFromInput('https://www.google.com/travel/hotels/entity/ChgI5r6y1_qK4e7aARoLL2cvMTFiN3l2dzUQAQ/prices?hl=id&gl=id&curr=IDR'),
+    'ChgI5r6y1_qK4e7aARoLL2cvMTFiN3l2dzUQAQ'
+  );
+  const migrated = normalizeHotelItem({
+    id: 'h-old',
+    name: 'Legacy Hotel',
+    city: 'Bogor',
+    propertyToken: 'ChIlegacyToken1234',
+  });
+  assert.equal(getHotelEntityId(migrated), 'ChIlegacyToken1234');
+  assert.equal(migrated.entityId, 'ChIlegacyToken1234');
+
+  const csvRows = [
+    'name,city,entityId',
+    '"Grand Hotel, Jakarta",Jakarta,ChIjakarta001',
+    'Aston Bogor Hotel,Bogor,https://www.google.com/travel/hotels/entity/ChIbogor002/prices',
+    'Hotel Tanpa Entity,Bandung,',
+  ];
+  for (let i = 1; i <= 102; i++) {
+    csvRows.push(`Hotel Nusantara ${i},${i % 2 === 0 ? 'Bali' : 'Surabaya'},ChIautoEntity_${i}`);
+  }
+  const parsedCsv = parseCsvHotels(csvRows.join('\n'));
+  assert.equal(parsedCsv.length, 105);
+  assert.equal(parsedCsv[0].name, 'Grand Hotel, Jakarta');
+  assert.equal(parsedCsv[1].entityId, 'ChIbogor002');
+  assert.equal(parsedCsv[2].entityId, undefined);
+
+  const merged = mergeImportedHotels([], parsedCsv);
+  assert.equal(merged.addedCount, 105);
+
+  const exportedCsv = exportHotelsToCsv(merged.nextHotels);
+  const reParsedCsv = parseCsvHotels(exportedCsv);
+  assert.equal(reParsedCsv.length, 105);
+
+  const exportedJson = exportHotelsToJson(merged.nextHotels);
+  const reParsedJson = parseJsonHotels(exportedJson);
+  assert.equal(reParsedJson.length, 105);
+  assert.equal(reParsedJson[0].entityId, 'ChIjakarta001');
+
+  const counts = computeCityCounts(merged.nextHotels);
+  assert.equal(counts.find((c) => c.city === 'Bali')?.count, 51);
+  assert.equal(counts.find((c) => c.city === 'Surabaya')?.count, 51);
+});
+
+test('filterHotelsPortfolio and paginateList slice 100+ hotels accurately', () => {
+  const hotels: HotelPortfolioItem[] = Array.from({ length: 105 }, (_, i) => ({
+    id: `h-${i + 1}`,
+    name: `Hotel ${i + 1}`,
+    city: i < 40 ? 'Bogor' : i < 80 ? 'Bali' : 'Bandung',
+  }));
+  const anyDisparityIds = new Set(['h-2', 'h-45', 'h-85']);
+
+  const bogorOnly = filterHotelsPortfolio({
+    hotels,
+    resultsByHotelId: {},
+    anyHorizonDisparityHotelIds: anyDisparityIds,
+    activeStatusFilter: 'ALL',
+    selectedCity: 'Bogor',
+    searchQuery: '',
+    onlyDisparityToggle: false,
+  });
+  assert.equal(bogorOnly.length, 40);
+
+  const disparityOnly = filterHotelsPortfolio({
+    hotels,
+    resultsByHotelId: {},
+    anyHorizonDisparityHotelIds: anyDisparityIds,
+    activeStatusFilter: 'ALL',
+    selectedCity: 'ALL',
+    searchQuery: '',
+    onlyDisparityToggle: true,
+  });
+  assert.deepEqual(disparityOnly.map((h) => h.id), ['h-2', 'h-45', 'h-85']);
+
+  const page2 = paginateList(hotels, 2, 25);
+  assert.equal(page2.currentPage, 2);
+  assert.equal(page2.totalPages, 5);
+  assert.equal(page2.pageItems.length, 25);
+  assert.equal(page2.startIndex, 25);
+  assert.equal(page2.endIndex, 50);
+  assert.equal(page2.pageItems[0].id, 'h-26');
+});
+
+test('saveResultsToStorage prunes past < wibToday and survives QuotaExceededError via compaction/eviction', () => {
+  const store = new Map<string, string>();
+  let simulateTightQuota = false;
+  const mockStorage: StorageLike = {
+    getItem: (k) => store.get(k) ?? null,
+    setItem: (k, v) => {
+      if (simulateTightQuota && v.length > 2500) {
+        throw new Error('QuotaExceededError');
+      }
+      store.set(k, v);
+    },
+  };
+
+  store.set(
+    'tiket_parity_hotels_v1',
+    JSON.stringify([{ id: 'h1', name: 'Old Hotel', city: 'Bogor', propertyToken: 'ChIoldToken1234' }])
+  );
+  const loadedHotels = loadStoredHotels(mockStorage);
+  assert.equal(loadedHotels[0].entityId, 'ChIoldToken1234');
+
+  const baseRes: HotelParityResult = {
+    hotelId: 'h1',
+    hotelName: 'Hotel Test',
+    city: 'Bogor',
+    checkIn: '2026-12-04',
+    checkOut: '2026-12-05',
+    googleHotelsUrl: 'https://www.google.com/travel/search',
+    rates: [
+      { otaName: 'Tiket.com', price: 900000, currency: 'IDR', bookingUrl: `https://example.com/${'x'.repeat(300)}` },
+    ],
+    tiketPrice: 900000,
+    cheapestCompetitor: null,
+    gapAmount: null,
+    gapPercent: null,
+    status: 'WIN',
+    source: 'rpc',
+    cached: false,
+    fetchedAt: '2026-12-05T08:00:00Z',
+  };
+
+  const map: Record<string, HotelParityResult> = {
+    'h1::2026-12-04::2026-12-05': baseRes, // expired (< wibToday 2026-12-05)
+  };
+  for (let offset = 0; offset < 25; offset++) {
+    const ci = addDaysToIsoDate('2026-12-05', offset);
+    const co = addDaysToIsoDate(ci, 1);
+    map[`h1::${ci}::${co}`] = { ...baseRes, checkIn: ci, checkOut: co };
+  }
+
+  simulateTightQuota = true;
+  const saveOutcome = saveResultsToStorage(map, '2026-12-05', mockStorage);
+  assert.equal(saveOutcome.saved, true);
+  assert.equal(saveOutcome.compacted, true);
+  const rawSaved = store.get('tiket_parity_results_v2') ?? '{}';
+  assert.ok(!rawSaved.includes('2026-12-04'), 'Expired date < wibToday must be pruned');
+});
+

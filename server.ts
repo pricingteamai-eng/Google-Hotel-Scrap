@@ -2,7 +2,7 @@ import 'dotenv/config';
 import express from 'express';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { isValidIsoDate } from './src/utils/parity.ts';
+import { extractEntityIdFromInput, isValidIsoDate } from './src/utils/parity.ts';
 import {
   getBackendCacheStats,
   syncHotelParityLive,
@@ -16,7 +16,7 @@ import {
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
-const TOKEN_REGEX = /^Ch[A-Za-z0-9_-]{6,100}$/;
+const ENTITY_ID_REGEX = /^[A-Za-z0-9_-]{8,140}$/;
 
 function validateSyncInput(body: unknown): SyncHotelInput | string {
   if (!body || typeof body !== 'object') {
@@ -28,7 +28,12 @@ function validateSyncInput(body: unknown): SyncHotelInput | string {
   const city = typeof obj.city === 'string' ? obj.city.trim().slice(0, 100) : '';
   const checkIn = typeof obj.checkIn === 'string' ? obj.checkIn.trim() : '';
   const checkOut = typeof obj.checkOut === 'string' ? obj.checkOut.trim() : '';
-  const rawToken = typeof obj.propertyToken === 'string' ? obj.propertyToken.trim() : '';
+  const rawEntity =
+    typeof obj.entityId === 'string'
+      ? obj.entityId.trim()
+      : typeof obj.propertyToken === 'string'
+      ? obj.propertyToken.trim()
+      : '';
   const forceRefresh = Boolean(obj.forceRefresh);
 
   if (!hotelId || !hotelName) {
@@ -41,12 +46,13 @@ function validateSyncInput(body: unknown): SyncHotelInput | string {
     return 'Tanggal checkOut harus setelah checkIn.';
   }
 
-  let propertyToken: string | undefined;
-  if (rawToken) {
-    if (!TOKEN_REGEX.test(rawToken)) {
-      return 'Format propertyToken Google Hotels tidak valid.';
+  let entityId: string | undefined;
+  if (rawEntity) {
+    const extracted = extractEntityIdFromInput(rawEntity);
+    if (!extracted || !ENTITY_ID_REGEX.test(extracted)) {
+      return 'Format entityId Google Hotels tidak valid.';
     }
-    propertyToken = rawToken;
+    entityId = extracted;
   }
 
   return {
@@ -55,7 +61,8 @@ function validateSyncInput(body: unknown): SyncHotelInput | string {
     city,
     checkIn,
     checkOut,
-    propertyToken,
+    entityId,
+    propertyToken: entityId,
     forceRefresh,
   };
 }
@@ -83,6 +90,10 @@ async function createApp() {
 
     try {
       const result = await syncHotelParityLive(validated);
+      if (result.rateLimited) {
+        res.status(429).json(result);
+        return;
+      }
       res.json(result);
     } catch (err) {
       const message = err instanceof Error ? err.message : 'Gagal melakukan sinkronisasi hotel.';

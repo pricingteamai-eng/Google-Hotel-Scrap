@@ -28,12 +28,50 @@ export const DEFAULT_HOTELS: HotelPortfolioItem[] = [
 
 export const HORIZON_OFFSETS = Array.from({ length: 31 }, (_, idx) => idx);
 
+export const TIER_1_TTL_MS = 2 * 60 * 60 * 1000; // H0-H+3: 2 hours
+export const TIER_2_TTL_MS = 6 * 60 * 60 * 1000; // H+4-H+14: 6 hours
+export const TIER_3_TTL_MS = 18 * 60 * 60 * 1000; // H+15-H+30: 18 hours
+
+export const SYNC_JITTER_MIN_MS = 1500;
+export const SYNC_JITTER_MAX_MS = 3000;
+
 export interface HorizonWindow {
   offset: number;
   label: string;
   checkIn: string;
   checkOut: string;
   shortDate: string;
+}
+
+export function extractEntityIdFromInput(raw?: string): string | undefined {
+  if (!raw) return undefined;
+  const trimmed = raw.trim();
+  if (!trimmed) return undefined;
+  const urlMatch = trimmed.match(/\/entity\/([A-Za-z0-9_-]{8,140})/);
+  if (urlMatch?.[1]) return urlMatch[1];
+  if (/^[A-Za-z0-9_-]{8,140}$/.test(trimmed)) return trimmed;
+  return undefined;
+}
+
+export function getHotelEntityId(
+  item: Pick<HotelPortfolioItem, 'entityId' | 'propertyToken'>
+): string | undefined {
+  return extractEntityIdFromInput(item.entityId) ?? extractEntityIdFromInput(item.propertyToken);
+}
+
+export function normalizeHotelItem(
+  raw: Partial<HotelPortfolioItem> & { name: string }
+): HotelPortfolioItem {
+  const entityId = getHotelEntityId(raw);
+  return {
+    id:
+      raw.id?.trim() ||
+      `hotel-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+    name: raw.name.trim(),
+    city: raw.city?.trim() || DEFAULT_PORTFOLIO_CITY,
+    ...(entityId ? { entityId } : {}),
+    ...(raw.whatsappNumber?.trim() ? { whatsappNumber: raw.whatsappNumber.trim() } : {}),
+  };
 }
 
 export function formatLocalDateISO(date: Date): string {
@@ -112,6 +150,60 @@ export function prunePastResults(
   return next;
 }
 
+export function getHorizonOffset(checkInIso: string, baseWibIso = getJakartaDateString()): number {
+  const m1 = checkInIso.match(/^(\d{4})-(\d{2})-(\d{2})$/);
+  const m2 = baseWibIso.match(/^(\d{4})-(\d{2})-(\d{2})$/);
+  if (!m1 || !m2) return 0;
+  const utcTarget = Date.UTC(Number(m1[1]), Number(m1[2]) - 1, Number(m1[3]));
+  const utcBase = Date.UTC(Number(m2[1]), Number(m2[2]) - 1, Number(m2[3]));
+  return Math.max(0, Math.round((utcTarget - utcBase) / 86400000));
+}
+
+export function getTieredCacheTtlMs(offset: number): number {
+  if (offset <= 3) return TIER_1_TTL_MS;
+  if (offset <= 14) return TIER_2_TTL_MS;
+  return TIER_3_TTL_MS;
+}
+
+export function getTieredCacheLabel(offset: number): string {
+  if (offset <= 3) return 'Cache 2j';
+  if (offset <= 14) return 'Cache 6j';
+  return 'Cache 18j';
+}
+
+export function isResultFresh(
+  result: HotelParityResult | undefined,
+  offset: number,
+  nowMs = Date.now()
+): boolean {
+  if (!result) return false;
+  if (result.source === 'error' || result.rateLimited || result.error) return false;
+  const fetchedMs = Date.parse(result.fetchedAt);
+  if (!Number.isFinite(fetchedMs)) return false;
+  return nowMs - fetchedMs < getTieredCacheTtlMs(offset);
+}
+
+export function computeRandomJitterMs(
+  minMs = SYNC_JITTER_MIN_MS,
+  maxMs = SYNC_JITTER_MAX_MS,
+  randomFn = Math.random
+): number {
+  const low = Math.max(0, Math.min(minMs, maxMs));
+  const high = Math.max(low, maxMs);
+  return Math.round(low + randomFn() * (high - low));
+}
+
+export function compute429BackoffMs(
+  attempt: number,
+  baseMs = 4000,
+  maxMs = 32000,
+  randomFn = Math.random
+): number {
+  const exp = Math.min(maxMs, baseMs * Math.pow(2, Math.max(0, attempt)));
+  const jitter = Math.round(randomFn() * 1500);
+  return Math.min(maxMs, exp + jitter);
+}
+
 export function makeResultKey(hotelId: string, checkIn: string, checkOut: string): string {
   return `${hotelId}::${checkIn}::${checkOut}`;
 }
@@ -121,6 +213,100 @@ export interface SyncTask {
   checkIn: string;
   checkOut: string;
   label: string;
+  offset: number;
+  wave: 1 | 2;
+}
+
+export interface BuildWaveSyncOptions {
+  hotels: HotelPortfolioItem[];
+  horizons: HorizonWindow[];
+  activeCheckIn?: string;
+  activeCheckOut?: string;
+  resultsByKey?: Record<string, HotelParityResult>;
+  forceRefresh?: boolean;
+  nowMs?: number;
+}
+
+export function buildWaveSyncTasks({
+  hotels,
+  horizons,
+  activeCheckIn,
+  activeCheckOut,
+  resultsByKey,
+  forceRefresh = false,
+  nowMs = Date.now(),
+}: BuildWaveSyncOptions): { tasks: SyncTask[]; skippedFreshCount: number } {
+  const tasks: SyncTask[] = [];
+  let skippedFreshCount = 0;
+  const seenPerHotel = new Map<string, Set<string>>();
+  for (const hotel of hotels) {
+    seenPerHotel.set(hotel.id, new Set<string>());
+  }
+
+  const pushTask = (
+    hotel: HotelPortfolioItem,
+    checkIn: string,
+    checkOut: string,
+    label: string,
+    offset: number,
+    wave: 1 | 2
+  ) => {
+    if (!isValidIsoDate(checkIn) || !isValidIsoDate(checkOut) || checkOut <= checkIn) return;
+    const seen = seenPerHotel.get(hotel.id);
+    if (!seen) return;
+    const dateKey = `${checkIn}::${checkOut}`;
+    if (seen.has(dateKey)) return;
+    seen.add(dateKey);
+
+    if (!forceRefresh && resultsByKey) {
+      const existing = resultsByKey[makeResultKey(hotel.id, checkIn, checkOut)];
+      if (isResultFresh(existing, offset, nowMs)) {
+        skippedFreshCount++;
+        return;
+      }
+    }
+
+    tasks.push({ hotel, checkIn, checkOut, label, offset, wave });
+  };
+
+  // Wave 1 (Priority): Complete H0-H+6 for ALL target hotels first (active date within H0-H+6 or custom date prioritized)
+  const wave1Horizons = horizons.filter((h) => h.offset <= 6);
+  const wave2Horizons = horizons.filter((h) => h.offset >= 7);
+
+  if (activeCheckIn && activeCheckOut) {
+    const matchedActive = horizons.find(
+      (h) => h.checkIn === activeCheckIn && h.checkOut === activeCheckOut
+    );
+    const activeOffset = matchedActive ? matchedActive.offset : 0;
+    const activeWave: 1 | 2 = !matchedActive || matchedActive.offset <= 6 ? 1 : 2;
+    if (activeWave === 1) {
+      for (const hotel of hotels) {
+        pushTask(
+          hotel,
+          activeCheckIn,
+          activeCheckOut,
+          matchedActive ? matchedActive.label : activeCheckIn,
+          activeOffset,
+          1
+        );
+      }
+    }
+  }
+
+  for (const h of wave1Horizons) {
+    for (const hotel of hotels) {
+      pushTask(hotel, h.checkIn, h.checkOut, h.label, h.offset, 1);
+    }
+  }
+
+  // Wave 2: Continue H+7-H+30 after Wave 1 completes
+  for (const h of wave2Horizons) {
+    for (const hotel of hotels) {
+      pushTask(hotel, h.checkIn, h.checkOut, h.label, h.offset, 2);
+    }
+  }
+
+  return { tasks, skippedFreshCount };
 }
 
 export function buildSyncTasks(
@@ -129,48 +315,13 @@ export function buildSyncTasks(
   activeCheckOut: string,
   horizons: HorizonWindow[]
 ): SyncTask[] {
-  const tasks: SyncTask[] = [];
-  const seenPerHotel = new Map<string, Set<string>>();
-  for (const hotel of hotels) {
-    seenPerHotel.set(hotel.id, new Set<string>());
-  }
-
-  const pushIfNew = (
-    hotel: HotelPortfolioItem,
-    checkIn: string,
-    checkOut: string,
-    label: string
-  ) => {
-    if (!isValidIsoDate(checkIn) || !isValidIsoDate(checkOut) || checkOut <= checkIn) return;
-    const seen = seenPerHotel.get(hotel.id);
-    if (!seen) return;
-    const dateKey = `${checkIn}::${checkOut}`;
-    if (seen.has(dateKey)) return;
-    seen.add(dateKey);
-    tasks.push({ hotel, checkIn, checkOut, label });
-  };
-
-  // Wave 1: Active date first across all hotels so main parity rows fill immediately
-  const matchedActiveHorizon = horizons.find(
-    (h) => h.checkIn === activeCheckIn && h.checkOut === activeCheckOut
-  );
-  for (const hotel of hotels) {
-    pushIfNew(
-      hotel,
-      activeCheckIn,
-      activeCheckOut,
-      matchedActiveHorizon ? matchedActiveHorizon.label : activeCheckIn
-    );
-  }
-
-  // Wave 2: Horizon columns H0..H+30 sequentially across portfolio
-  for (const h of horizons) {
-    for (const hotel of hotels) {
-      pushIfNew(hotel, h.checkIn, h.checkOut, h.label);
-    }
-  }
-
-  return tasks;
+  return buildWaveSyncTasks({
+    hotels,
+    horizons,
+    activeCheckIn,
+    activeCheckOut,
+    forceRefresh: true,
+  }).tasks;
 }
 
 export function formatIDR(amount: number | null | undefined): string {
@@ -310,21 +461,31 @@ export function calculateParityMetrics(rates: OtaRate[]): {
 }
 
 export function reconcileParityResult(result: HotelParityResult): HotelParityResult {
-  if (!Array.isArray(result.rates) || result.rates.length === 0) {
-    if (result.cheapestCompetitor && isOfficialWebsiteRate({ otaName: result.cheapestCompetitor.otaName })) {
+  const normalizedEntityId =
+    extractEntityIdFromInput(result.entityId) ?? extractEntityIdFromInput(result.propertyToken);
+  const withEntityId: HotelParityResult = {
+    ...result,
+    ...(normalizedEntityId ? { entityId: normalizedEntityId, propertyToken: normalizedEntityId } : {}),
+  };
+
+  if (!Array.isArray(withEntityId.rates) || withEntityId.rates.length === 0) {
+    if (
+      withEntityId.cheapestCompetitor &&
+      isOfficialWebsiteRate({ otaName: withEntityId.cheapestCompetitor.otaName })
+    ) {
       return {
-        ...result,
+        ...withEntityId,
         cheapestCompetitor: null,
         gapAmount: null,
         gapPercent: null,
-        status: result.tiketPrice != null ? 'WIN' : 'SOLD_OUT',
+        status: withEntityId.tiketPrice != null ? 'WIN' : 'SOLD_OUT',
       };
     }
-    return result;
+    return withEntityId;
   }
-  const metrics = calculateParityMetrics(result.rates);
+  const metrics = calculateParityMetrics(withEntityId.rates);
   return {
-    ...result,
+    ...withEntityId,
     tiketPrice: metrics.tiketPrice,
     cheapestCompetitor: metrics.cheapestCompetitor,
     gapAmount: metrics.gapAmount,
@@ -463,23 +624,124 @@ export function buildWhatsAppUrl(message: string, phoneInput?: string): string {
 export function parseBulkHotelsInput(
   rawText: string,
   defaultCity = DEFAULT_PORTFOLIO_CITY
-): Array<{ name: string; city: string }> {
+): Array<{ name: string; city: string; entityId?: string }> {
   const lines = rawText
     .split(/\r?\n/)
     .map((line) => line.trim())
     .filter(Boolean);
 
-  const parsed: Array<{ name: string; city: string }> = [];
+  const parsed: Array<{ name: string; city: string; entityId?: string }> = [];
   for (const line of lines) {
-    // Support comma, tab, or semicolon separators: "Nama Hotel, Kota"
+    // Support comma, tab, or semicolon separators: "Nama Hotel, Kota[, entityId]"
     const separator = line.includes('\t') ? '\t' : line.includes(';') ? ';' : ',';
     const parts = line.split(separator).map((p) => p.trim()).filter(Boolean);
     if (parts.length === 0) continue;
+
+    // Skip CSV header if pasted directly
+    if (
+      parsed.length === 0 &&
+      parts[0].toLowerCase() === 'name' &&
+      (parts[1]?.toLowerCase() === 'city' || parts.length === 1)
+    ) {
+      continue;
+    }
+
     const name = parts[0];
-    const city = parts.slice(1).join(', ') || defaultCity;
+    const city = parts[1] || defaultCity;
+    const entityId = parts[2] ? extractEntityIdFromInput(parts[2]) : undefined;
     if (name.length >= 2) {
-      parsed.push({ name, city });
+      parsed.push({
+        name,
+        city,
+        ...(entityId ? { entityId } : {}),
+      });
     }
   }
   return parsed;
+}
+
+export interface CityCountItem {
+  city: string;
+  count: number;
+}
+
+export function computeCityCounts(hotels: HotelPortfolioItem[]): CityCountItem[] {
+  const counts = new Map<string, number>();
+  for (const h of hotels) {
+    const city = h.city.trim() || DEFAULT_PORTFOLIO_CITY;
+    counts.set(city, (counts.get(city) ?? 0) + 1);
+  }
+  return Array.from(counts.entries())
+    .map(([city, count]) => ({ city, count }))
+    .sort((a, b) => b.count - a.count || a.city.localeCompare(b.city));
+}
+
+export function filterHotelsPortfolio(options: {
+  hotels: HotelPortfolioItem[];
+  resultsByHotelId: Record<string, HotelParityResult>;
+  anyHorizonDisparityHotelIds: Set<string>;
+  activeStatusFilter: 'ALL' | ParityStatus;
+  selectedCity: string;
+  searchQuery: string;
+  onlyDisparityToggle: boolean;
+}): HotelPortfolioItem[] {
+  const {
+    hotels,
+    resultsByHotelId,
+    anyHorizonDisparityHotelIds,
+    activeStatusFilter,
+    selectedCity,
+    searchQuery,
+    onlyDisparityToggle,
+  } = options;
+  const query = searchQuery.trim().toLowerCase();
+
+  return hotels.filter((hotel) => {
+    if (selectedCity !== 'ALL' && hotel.city.trim().toLowerCase() !== selectedCity.trim().toLowerCase()) {
+      return false;
+    }
+
+    if (onlyDisparityToggle && !anyHorizonDisparityHotelIds.has(hotel.id)) {
+      return false;
+    }
+
+    if (activeStatusFilter !== 'ALL') {
+      const activeRes = resultsByHotelId[hotel.id];
+      if (!activeRes || activeRes.status !== activeStatusFilter) {
+        return false;
+      }
+    }
+
+    if (query) {
+      const hay = `${hotel.name} ${hotel.city} ${getHotelEntityId(hotel) ?? ''}`.toLowerCase();
+      if (!hay.includes(query)) return false;
+    }
+
+    return true;
+  });
+}
+
+export function paginateList<T>(
+  items: T[],
+  requestedPage: number,
+  pageSize: number
+): {
+  pageItems: T[];
+  currentPage: number;
+  totalPages: number;
+  startIndex: number;
+  endIndex: number;
+} {
+  const safeSize = Math.max(1, pageSize);
+  const totalPages = Math.max(1, Math.ceil(items.length / safeSize));
+  const currentPage = Math.min(Math.max(1, requestedPage), totalPages);
+  const startIndex = (currentPage - 1) * safeSize;
+  const endIndex = Math.min(items.length, startIndex + safeSize);
+  return {
+    pageItems: items.slice(startIndex, endIndex),
+    currentPage,
+    totalPages,
+    startIndex,
+    endIndex,
+  };
 }

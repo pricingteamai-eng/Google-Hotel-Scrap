@@ -170,18 +170,18 @@ async function ensureIdrCurrencyIfNeeded(page: Page): Promise<void> {
 async function renderLiveRateSheetPng(
   page: Page,
   input: SyncHotelInput,
-  propertyToken: string | undefined
-): Promise<{ pngBuffer: Buffer; googleHotelsUrl: string; resolvedToken?: string }> {
+  entityId: string | undefined
+): Promise<{ pngBuffer: Buffer; googleHotelsUrl: string; resolvedEntityId?: string }> {
   let syncResult = await syncHotelParityLive({
     ...input,
-    propertyToken,
+    entityId,
     forceRefresh: false,
   });
 
   if (syncResult.rates.length === 0 && input.forceRefresh) {
     syncResult = await syncHotelParityLive({
       ...input,
-      propertyToken,
+      entityId,
       forceRefresh: true,
     });
   }
@@ -207,7 +207,7 @@ async function renderLiveRateSheetPng(
   return {
     pngBuffer,
     googleHotelsUrl: syncResult.googleHotelsUrl,
-    resolvedToken: syncResult.propertyToken,
+    resolvedEntityId: syncResult.entityId ?? syncResult.propertyToken,
   };
 }
 
@@ -222,15 +222,15 @@ export async function captureGoogleHotelsScreenshot(
     throw new Error('Parameter hotel atau tanggal screenshot tidak valid.');
   }
 
-  let propertyToken = input.propertyToken?.trim() || undefined;
-  if (!propertyToken) {
+  let entityId = (input.entityId ?? input.propertyToken)?.trim() || undefined;
+  if (!entityId) {
     const resolved = await resolvePropertyToken(hotelName, city);
     if (resolved) {
-      propertyToken = resolved;
+      entityId = resolved;
     }
   }
 
-  const cacheKey = `${(propertyToken || `${hotelName}::${city}`).toLowerCase()}::${checkIn}::${checkOut}`;
+  const cacheKey = `${(entityId || `${hotelName}::${city}`).toLowerCase()}::${checkIn}::${checkOut}`;
   if (!input.forceRefresh) {
     const cached = screenshotCache.get(cacheKey);
     if (cached) {
@@ -247,7 +247,7 @@ export async function captureGoogleHotelsScreenshot(
     city,
     checkIn,
     checkOut,
-    propertyToken
+    entityId
   );
 
   const captureOutput = await screenshotLimiter.run(async () => {
@@ -358,17 +358,17 @@ export async function captureGoogleHotelsScreenshot(
           pngBuffer,
           captureMode: 'live_browser' as const,
           googleHotelsUrl,
-          resolvedToken: propertyToken,
+          resolvedEntityId: entityId,
         };
       }
 
       // Fallback: Render crisp server-side Google Hotels rate evidence PNG using live RPC/HTML data
-      const fallback = await renderLiveRateSheetPng(page, input, propertyToken);
+      const fallback = await renderLiveRateSheetPng(page, input, entityId);
       return {
         pngBuffer: fallback.pngBuffer,
         captureMode: 'live_rate_sheet' as const,
         googleHotelsUrl: fallback.googleHotelsUrl,
-        resolvedToken: fallback.resolvedToken ?? propertyToken,
+        resolvedEntityId: fallback.resolvedEntityId ?? entityId,
       };
     } finally {
       await context.close().catch(() => {});
@@ -376,8 +376,8 @@ export async function captureGoogleHotelsScreenshot(
     }
   });
 
-  if (captureOutput.resolvedToken) {
-    propertyToken = captureOutput.resolvedToken;
+  if (captureOutput.resolvedEntityId) {
+    entityId = captureOutput.resolvedEntityId;
   }
   googleHotelsUrl = captureOutput.googleHotelsUrl;
 
@@ -387,7 +387,7 @@ export async function captureGoogleHotelsScreenshot(
     city,
     checkIn,
     checkOut,
-    propertyToken,
+    ...(entityId ? { entityId, propertyToken: entityId } : {}),
     googleHotelsUrl,
     imageDataUrl,
     mimeType: 'image/png',

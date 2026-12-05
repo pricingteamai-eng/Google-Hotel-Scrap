@@ -150,10 +150,13 @@ test('ConcurrencyLimiter caps simultaneous executions to 3', async () => {
   assert.equal(maxObserved, 3);
 });
 
-test('TtlCache expires entries after TTL elapses', async () => {
+test('TtlCache expires entries after TTL elapses and honors custom tiered TTL', async () => {
   const cache = new TtlCache<string>(30);
   cache.set('k1', 'v1');
+  cache.set('k2', 'v2', 120);
   assert.equal(cache.get('k1'), 'v1');
+  assert.equal(cache.get('k2'), 'v2');
   await new Promise((r) => setTimeout(r, 45));
   assert.equal(cache.get('k1'), null);
+  assert.equal(cache.get('k2'), 'v2');
 });

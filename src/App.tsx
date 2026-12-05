@@ -8,77 +8,57 @@ import { ManageHotelsModal } from './components/ManageHotelsModal.tsx';
 import { ParityMatrixTable, type ParityFilter } from './components/ParityMatrixTable.tsx';
 import { SummaryStrip } from './components/SummaryStrip.tsx';
 import { TopBar } from './components/TopBar.tsx';
-import { WorkspaceToolbar, type AutoSyncIntervalSeconds } from './components/WorkspaceToolbar.tsx';
+import {
+  WorkspaceToolbar,
+  type WaveSyncProgress,
+} from './components/WorkspaceToolbar.tsx';
 import type {
   HotelParityResult,
   HotelPortfolioItem,
   HotelScreenshotResult,
+  PageSizeOption,
+  SyncEngineStatus,
+  SyncScope,
 } from './types/parity.ts';
 import {
   addDaysToIsoDate,
-  buildSyncTasks,
+  buildWaveSyncTasks,
+  compute429BackoffMs,
+  computeCityCounts,
   computeParitySummary,
+  computeRandomJitterMs,
   DEFAULT_HOTELS,
+  filterHotelsPortfolio,
   getHorizonWindows,
+  getHotelEntityId,
   getJakartaDateString,
   isValidIsoDate,
   makeResultKey,
+  paginateList,
   prunePastResults,
   reconcileParityResult,
   type HorizonWindow,
   type SyncTask,
 } from './utils/parity.ts';
+import {
+  buildCsvTemplateSample,
+  downloadTextFile,
+  exportHotelsToCsv,
+  exportHotelsToJson,
+  mergeImportedHotels,
+  parseCsvHotels,
+  parseJsonHotels,
+} from './utils/portfolioIo.ts';
 import type { DisparityReportEntry } from './utils/report.ts';
+import {
+  loadStoredHotels,
+  loadStoredResultsByKey,
+  saveHotelsToStorage,
+  saveResultsToStorage,
+} from './utils/storage.ts';
 
-const STORAGE_HOTELS_KEY = 'tiket_parity_hotels_v1';
-const STORAGE_RESULTS_KEY = 'tiket_parity_results_v2';
-const LEGACY_RESULTS_KEY = 'tiket_parity_results_v1';
-
-function loadStoredHotels(): HotelPortfolioItem[] {
-  try {
-    const raw = localStorage.getItem(STORAGE_HOTELS_KEY);
-    if (!raw) return DEFAULT_HOTELS;
-    const parsed = JSON.parse(raw);
-    if (Array.isArray(parsed)) return parsed;
-  } catch {
-    // Ignore storage errors
-  }
-  return DEFAULT_HOTELS;
-}
-
-function loadStoredResultsByKey(minCheckInIso: string): Record<string, HotelParityResult> {
-  try {
-    const raw = localStorage.getItem(STORAGE_RESULTS_KEY);
-    if (raw) {
-      const parsed = JSON.parse(raw) as Record<string, HotelParityResult>;
-      if (parsed && typeof parsed === 'object') {
-        const reconciled: Record<string, HotelParityResult> = {};
-        for (const [k, res] of Object.entries(parsed)) {
-          if (res && typeof res === 'object') {
-            reconciled[k] = reconcileParityResult(res);
-          }
-        }
-        return prunePastResults(reconciled, minCheckInIso);
-      }
-    }
-    const legacyRaw = localStorage.getItem(LEGACY_RESULTS_KEY);
-    if (legacyRaw) {
-      const legacy = JSON.parse(legacyRaw) as Record<string, HotelParityResult>;
-      if (legacy && typeof legacy === 'object') {
-        const migrated: Record<string, HotelParityResult> = {};
-        for (const res of Object.values(legacy)) {
-          if (res?.hotelId && res?.checkIn && res?.checkOut) {
-            migrated[makeResultKey(res.hotelId, res.checkIn, res.checkOut)] = reconcileParityResult(res);
-          }
-        }
-        return prunePastResults(migrated, minCheckInIso);
-      }
-    }
-  } catch {
-    // Ignore storage errors
-  }
-  return {};
-}
+const MAX_CLIENT_CONCURRENCY = 2;
+const MAX_429_QUEUE_RETRIES = 3;
 
 export default function App() {
   const [wibToday, setWibToday] = useState<string>(() => getJakartaDateString());
@@ -92,19 +72,23 @@ export default function App() {
   const [checkOut, setCheckOut] = useState<string>(() =>
     addDaysToIsoDate(getJakartaDateString(), 1)
   );
-  const [autoSyncSeconds, setAutoSyncSeconds] = useState<AutoSyncIntervalSeconds>(10);
-  const [nextAutoSyncSeconds, setNextAutoSyncSeconds] = useState<number | null>(10);
 
+  // Sync Engine State (1-Klik Wave Sync)
+  const [syncScope, setSyncScope] = useState<SyncScope>('page');
+  const [syncStatus, setSyncStatus] = useState<SyncEngineStatus>('idle');
+  const [syncProgress, setSyncProgress] = useState<WaveSyncProgress | null>(null);
   const [syncingKeys, setSyncingKeys] = useState<Record<string, boolean>>({});
-  const [isSyncingAll, setIsSyncingAll] = useState(false);
-  const [syncProgress, setSyncProgress] = useState<{
-    completed: number;
-    total: number;
-    currentHotelName?: string;
-  } | null>(null);
+  const [portfolioFeedback, setPortfolioFeedback] = useState<string | null>(null);
 
+  // Filters & Pagination State
   const [activeFilter, setActiveFilter] = useState<ParityFilter>('ALL');
+  const [selectedCity, setSelectedCity] = useState<string>('ALL');
+  const [onlyDisparityHotels, setOnlyDisparityHotels] = useState<boolean>(false);
   const [searchQuery, setSearchQuery] = useState('');
+  const [pageSize, setPageSize] = useState<PageSizeOption>(25);
+  const [currentPage, setCurrentPage] = useState<number>(1);
+
+  // Modals & Inspector State
   const [inspectorTarget, setInspectorTarget] = useState<{
     hotelId: string;
     checkIn: string;
@@ -127,26 +111,19 @@ export default function App() {
   }, [checkIn, checkOut]);
 
   useEffect(() => {
-    try {
-      localStorage.setItem(STORAGE_HOTELS_KEY, JSON.stringify(hotels));
-    } catch {
-      // Ignore quota errors
-    }
+    saveHotelsToStorage(hotels);
   }, [hotels]);
 
   useEffect(() => {
-    try {
-      localStorage.setItem(STORAGE_RESULTS_KEY, JSON.stringify(resultsByKey));
-    } catch {
-      // Ignore quota errors
-    }
-  }, [resultsByKey]);
+    saveResultsToStorage(resultsByKey, wibToday);
+  }, [resultsByKey, wibToday]);
 
-  const resolvedTokensRef = useRef<Record<string, string>>({});
+  const resolvedEntityIdsRef = useRef<Record<string, string>>({});
   useEffect(() => {
     for (const h of hotels) {
-      if (h.propertyToken) {
-        resolvedTokensRef.current[h.id] = h.propertyToken;
+      const entityId = getHotelEntityId(h);
+      if (entityId) {
+        resolvedEntityIdsRef.current[h.id] = entityId;
       }
     }
   }, [hotels]);
@@ -158,12 +135,16 @@ export default function App() {
       targetCheckOut: string,
       forceRefresh = false
     ): Promise<HotelParityResult | null> => {
-      if (!isValidIsoDate(targetCheckIn) || !isValidIsoDate(targetCheckOut) || targetCheckOut <= targetCheckIn) {
+      if (
+        !isValidIsoDate(targetCheckIn) ||
+        !isValidIsoDate(targetCheckOut) ||
+        targetCheckOut <= targetCheckIn
+      ) {
         return null;
       }
 
       const key = makeResultKey(hotel.id, targetCheckIn, targetCheckOut);
-      const latestToken = resolvedTokensRef.current[hotel.id] ?? hotel.propertyToken;
+      const latestEntityId = resolvedEntityIdsRef.current[hotel.id] ?? getHotelEntityId(hotel);
       setSyncingKeys((prev) => ({ ...prev, [key]: true }));
       try {
         const res = await fetch('/api/hotels/sync', {
@@ -175,25 +156,48 @@ export default function App() {
             city: hotel.city,
             checkIn: targetCheckIn,
             checkOut: targetCheckOut,
-            propertyToken: latestToken,
+            entityId: latestEntityId,
             forceRefresh,
           }),
         });
 
         const rawData = (await res.json()) as HotelParityResult & { error?: string };
+        if (res.status === 429) {
+          const rateLimitedResult = reconcileParityResult({
+            ...rawData,
+            hotelId: hotel.id,
+            hotelName: hotel.name,
+            city: hotel.city,
+            checkIn: targetCheckIn,
+            checkOut: targetCheckOut,
+            source: 'error',
+            rateLimited: true,
+            error:
+              rawData.error ||
+              'Google Hotels membatasi permintaan sementara (HTTP 429).',
+          });
+          setResultsByKey((prev) => ({ ...prev, [key]: rateLimitedResult }));
+          return rateLimitedResult;
+        }
+
         if (!res.ok) {
           throw new Error(rawData.error || `HTTP ${res.status}`);
         }
 
         const data = reconcileParityResult(rawData);
         setResultsByKey((prev) => ({ ...prev, [key]: data }));
-        if (data.propertyToken) {
-          resolvedTokensRef.current[hotel.id] = data.propertyToken;
-        }
-        if (data.propertyToken && data.propertyToken !== hotel.propertyToken) {
-          setHotels((prev) =>
-            prev.map((h) => (h.id === hotel.id ? { ...h, propertyToken: data.propertyToken } : h))
-          );
+        const returnedEntityId = data.entityId ?? data.propertyToken;
+        if (returnedEntityId) {
+          resolvedEntityIdsRef.current[hotel.id] = returnedEntityId;
+          if (returnedEntityId !== getHotelEntityId(hotel)) {
+            setHotels((prev) =>
+              prev.map((h) =>
+                h.id === hotel.id
+                  ? { ...h, entityId: returnedEntityId, propertyToken: undefined }
+                  : h
+              )
+            );
+          }
         }
         return data;
       } catch (err) {
@@ -204,13 +208,17 @@ export default function App() {
           city: hotel.city,
           checkIn: targetCheckIn,
           checkOut: targetCheckOut,
-          propertyToken: hotel.propertyToken,
-          googleHotelsUrl: `https://www.google.com/travel/search?${new URLSearchParams({
-            q: `${hotel.name} ${hotel.city}`.trim(),
-            gl: 'id',
-            hl: 'id',
-            curr: 'IDR',
-          }).toString()}`,
+          ...(latestEntityId ? { entityId: latestEntityId } : {}),
+          googleHotelsUrl: latestEntityId
+            ? `https://www.google.com/travel/hotels/entity/${encodeURIComponent(
+                latestEntityId
+              )}/prices?hl=id&gl=id&curr=IDR`
+            : `https://www.google.com/travel/search?${new URLSearchParams({
+                q: `${hotel.name} ${hotel.city}`.trim(),
+                gl: 'id',
+                hl: 'id',
+                curr: 'IDR',
+              }).toString()}`,
           rates: [],
           tiketPrice: null,
           cheapestCompetitor: null,
@@ -238,12 +246,16 @@ export default function App() {
       targetCheckOut: string,
       forceRefresh = false
     ): Promise<HotelScreenshotResult | null> => {
-      if (!isValidIsoDate(targetCheckIn) || !isValidIsoDate(targetCheckOut) || targetCheckOut <= targetCheckIn) {
+      if (
+        !isValidIsoDate(targetCheckIn) ||
+        !isValidIsoDate(targetCheckOut) ||
+        targetCheckOut <= targetCheckIn
+      ) {
         return null;
       }
 
       const key = makeResultKey(hotel.id, targetCheckIn, targetCheckOut);
-      const latestToken = resolvedTokensRef.current[hotel.id] ?? hotel.propertyToken;
+      const latestEntityId = resolvedEntityIdsRef.current[hotel.id] ?? getHotelEntityId(hotel);
       setCapturingScreenshotKeys((prev) => ({ ...prev, [key]: true }));
       setScreenshotErrorByKey((prev) => {
         if (!prev[key]) return prev;
@@ -262,7 +274,7 @@ export default function App() {
             city: hotel.city,
             checkIn: targetCheckIn,
             checkOut: targetCheckOut,
-            propertyToken: latestToken,
+            entityId: latestEntityId,
             forceRefresh,
           }),
         });
@@ -273,13 +285,18 @@ export default function App() {
         }
 
         setScreenshotsByKey((prev) => ({ ...prev, [key]: data }));
-        if (data.propertyToken) {
-          resolvedTokensRef.current[hotel.id] = data.propertyToken;
-        }
-        if (data.propertyToken && data.propertyToken !== hotel.propertyToken) {
-          setHotels((prev) =>
-            prev.map((h) => (h.id === hotel.id ? { ...h, propertyToken: data.propertyToken } : h))
-          );
+        const returnedEntityId = data.entityId ?? data.propertyToken;
+        if (returnedEntityId) {
+          resolvedEntityIdsRef.current[hotel.id] = returnedEntityId;
+          if (returnedEntityId !== getHotelEntityId(hotel)) {
+            setHotels((prev) =>
+              prev.map((h) =>
+                h.id === hotel.id
+                  ? { ...h, entityId: returnedEntityId, propertyToken: undefined }
+                  : h
+              )
+            );
+          }
         }
         return data;
       } catch (err) {
@@ -293,131 +310,339 @@ export default function App() {
     },
     []
   );
-  const runSyncTasks = useCallback(
-    async (tasks: SyncTask[], forceRefresh = false) => {
-      if (tasks.length === 0) return;
 
-      setIsSyncingAll(true);
-      setSyncProgress({
-        completed: 0,
-        total: tasks.length,
-        currentHotelName: `${tasks[0].hotel.name} (${tasks[0].label})`,
-      });
+  // Wave Sync Controller Refs (Pause / Resume / Cancel / Cool-down)
+  const syncRunIdRef = useRef(0);
+  const isPausedRef = useRef(false);
+  const pauseWaitersRef = useRef<Array<() => void>>([]);
+  const cooldownUntilRef = useRef(0);
+  const syncStatusRef = useRef<SyncEngineStatus>(syncStatus);
+  syncStatusRef.current = syncStatus;
 
-      let completed = 0;
-      const queue = [...tasks];
-      const workerCount = Math.min(3, queue.length);
+  const releasePauseWaiters = useCallback(() => {
+    const waiters = pauseWaitersRef.current.splice(0);
+    waiters.forEach((resolve) => resolve());
+  }, []);
 
-      const runWorker = async () => {
-        while (queue.length > 0) {
-          const item = queue.shift();
-          if (!item) break;
-          setSyncProgress((prev) =>
-            prev
-              ? { ...prev, currentHotelName: `${item.hotel.name} (${item.label})` }
-              : prev
-          );
-          await syncHotelForDates(item.hotel, item.checkIn, item.checkOut, forceRefresh);
-          completed++;
-          const next = queue[0];
-          setSyncProgress({
-            completed,
-            total: tasks.length,
-            currentHotelName: next ? `${next.hotel.name} (${next.label})` : undefined,
+  const waitWhilePausedOrCooldown = useCallback(
+    async (runId: number): Promise<boolean> => {
+      while (syncRunIdRef.current === runId) {
+        if (isPausedRef.current) {
+          await new Promise<void>((resolve) => {
+            pauseWaitersRef.current.push(resolve);
           });
+          continue;
         }
-      };
-
-      await Promise.all(Array.from({ length: workerCount }, () => runWorker()));
-      setIsSyncingAll(false);
-      setSyncProgress(null);
+        const now = Date.now();
+        if (cooldownUntilRef.current > now) {
+          const waitMs = Math.min(1000, cooldownUntilRef.current - now);
+          await new Promise((r) => setTimeout(r, waitMs));
+          continue;
+        }
+        return true;
+      }
+      return false;
     },
-    [syncHotelForDates]
+    []
   );
 
-  const isSyncingAllRef = useRef(isSyncingAll);
-  isSyncingAllRef.current = isSyncingAll;
-
-  const handleSyncAll = useCallback(
-    async (forceRefresh = false) => {
-      if (isSyncingAllRef.current || hotels.length === 0 || dateError) return;
-      const tasks = buildSyncTasks(hotels, checkIn, checkOut, horizons);
-      await runSyncTasks(tasks, forceRefresh);
-    },
-    [checkIn, checkOut, dateError, horizons, hotels, runSyncTasks]
-  );
-
-  const handleSyncHotelAllHorizons = useCallback(
-    async (hotel: HotelPortfolioItem) => {
-      if (dateError) return;
-      const tasks = buildSyncTasks([hotel], checkIn, checkOut, horizons);
-      const queue = [...tasks];
-      const workerCount = Math.min(3, queue.length);
-      await Promise.all(
-        Array.from({ length: workerCount }, async () => {
-          while (queue.length > 0) {
-            const next = queue.shift();
-            if (!next) break;
-            await syncHotelForDates(next.hotel, next.checkIn, next.checkOut, true);
-          }
-        })
-      );
-    },
-    [checkIn, checkOut, dateError, horizons, syncHotelForDates]
-  );
-
-  const handleSyncAllRef = useRef(handleSyncAll);
-  handleSyncAllRef.current = handleSyncAll;
-
-  // Real-time initial background sync on first load when slots are empty
-  const didInitialAutoSyncRef = useRef(false);
-  useEffect(() => {
-    if (didInitialAutoSyncRef.current || hotels.length === 0 || dateError) return;
-    didInitialAutoSyncRef.current = true;
-    const allTasks = buildSyncTasks(hotels, checkIn, checkOut, horizons);
-    const missingTasks = allTasks.filter(
-      (t) => !resultsByKey[makeResultKey(t.hotel.id, t.checkIn, t.checkOut)]
-    );
-    if (missingTasks.length > 0) {
-      void runSyncTasks(missingTasks, false);
-    }
-  }, [checkIn, checkOut, dateError, horizons, hotels, resultsByKey, runSyncTasks]);
-
-  // Periodic real-time Auto-Sync timer (default: every 10 seconds)
-  useEffect(() => {
-    if (autoSyncSeconds === 0) {
-      setNextAutoSyncSeconds(null);
-      return;
-    }
-
-    let remaining: number = autoSyncSeconds;
-    setNextAutoSyncSeconds(remaining);
-
-    const timer = window.setInterval(() => {
-      if (isSyncingAllRef.current) {
+  const runWaveSyncQueue = useCallback(
+    async (tasks: SyncTask[], skippedFresh: number, forceRefresh = false) => {
+      if (tasks.length === 0) {
+        setPortfolioFeedback(
+          skippedFresh > 0
+            ? `Semua ${skippedFresh} slot sudah memiliki cache segar (Tiered Cache 2j/6j/18j).`
+            : 'Tidak ada slot yang perlu disinkronkan.'
+        );
         return;
       }
-      remaining -= 1;
-      if (remaining <= 0) {
-        void handleSyncAllRef.current(false);
-        remaining = autoSyncSeconds;
+
+      const runId = ++syncRunIdRef.current;
+      isPausedRef.current = false;
+      cooldownUntilRef.current = 0;
+      setPortfolioFeedback(null);
+      setSyncStatus('running');
+
+      const wave1Queue = tasks.filter((t) => t.wave === 1).map((t) => ({ ...t, retry429: 0 }));
+      const wave2Queue = tasks.filter((t) => t.wave === 2).map((t) => ({ ...t, retry429: 0 }));
+      const total = tasks.length;
+      let completed = 0;
+      const startedAt = Date.now();
+
+      const updateProgress = (
+        activeWave: 1 | 2,
+        currentHotelName?: string,
+        cooldownSecondsRemaining: number | null = null
+      ) => {
+        if (syncRunIdRef.current !== runId) return;
+        const elapsedSec = (Date.now() - startedAt) / 1000;
+        const etaSeconds =
+          completed >= 2 && elapsedSec > 0
+            ? Math.max(1, ((total - completed) * elapsedSec) / completed)
+            : null;
+        setSyncProgress({
+          completed,
+          total,
+          skippedFresh,
+          activeWave,
+          currentHotelName,
+          etaSeconds,
+          cooldownSecondsRemaining,
+        });
+      };
+
+      updateProgress(wave1Queue.length > 0 ? 1 : 2, `${tasks[0].hotel.name} (${tasks[0].label})`);
+
+      const runQueuePhase = async (
+        queue: Array<SyncTask & { retry429: number }>,
+        waveNumber: 1 | 2
+      ) => {
+        if (queue.length === 0) return;
+        const workerCount = Math.min(MAX_CLIENT_CONCURRENCY, queue.length);
+
+        const worker = async (workerIdx: number) => {
+          if (workerIdx > 0) {
+            await new Promise((r) => setTimeout(r, 850));
+          }
+
+          while (syncRunIdRef.current === runId) {
+            const canContinue = await waitWhilePausedOrCooldown(runId);
+            if (!canContinue) break;
+
+            const item = queue.shift();
+            if (!item) break;
+
+            updateProgress(waveNumber, `${item.hotel.name} (${item.label})`);
+            const res = await syncHotelForDates(
+              item.hotel,
+              item.checkIn,
+              item.checkOut,
+              forceRefresh
+            );
+
+            if (syncRunIdRef.current !== runId) break;
+
+            if (res?.rateLimited && item.retry429 < MAX_429_QUEUE_RETRIES) {
+              const backoffMs = compute429BackoffMs(item.retry429, 5000, 30000);
+              item.retry429 += 1;
+              queue.push(item);
+
+              const until = Date.now() + backoffMs;
+              if (until > cooldownUntilRef.current) {
+                cooldownUntilRef.current = until;
+              }
+              if (!isPausedRef.current) {
+                setSyncStatus('cooldown');
+              }
+              updateProgress(
+                waveNumber,
+                `${item.hotel.name} (${item.label})`,
+                Math.ceil(backoffMs / 1000)
+              );
+
+              while (
+                syncRunIdRef.current === runId &&
+                Date.now() < cooldownUntilRef.current &&
+                !isPausedRef.current
+              ) {
+                const remSec = Math.max(
+                  1,
+                  Math.ceil((cooldownUntilRef.current - Date.now()) / 1000)
+                );
+                updateProgress(waveNumber, `${item.hotel.name} (${item.label})`, remSec);
+                await new Promise((r) => setTimeout(r, 500));
+              }
+
+              if (syncRunIdRef.current === runId && !isPausedRef.current) {
+                setSyncStatus('running');
+              }
+              continue;
+            }
+
+            completed++;
+            const next = queue[0];
+            updateProgress(
+              waveNumber,
+              next ? `${next.hotel.name} (${next.label})` : undefined,
+              null
+            );
+
+            if (queue.length > 0 && syncRunIdRef.current === runId) {
+              const jitterMs = computeRandomJitterMs(1500, 3000);
+              await new Promise((r) => setTimeout(r, jitterMs));
+            }
+          }
+        };
+
+        await Promise.all(Array.from({ length: workerCount }, (_, idx) => worker(idx)));
+      };
+
+      // Wave 1 (H0-H+6) MUST complete for all target hotels before Wave 2 (H+7-H+30)
+      await runQueuePhase(wave1Queue, 1);
+      if (syncRunIdRef.current === runId && wave2Queue.length > 0) {
+        await runQueuePhase(wave2Queue, 2);
       }
-      setNextAutoSyncSeconds(remaining);
-    }, 1000);
 
-    return () => window.clearInterval(timer);
-  }, [autoSyncSeconds]);
+      if (syncRunIdRef.current === runId) {
+        setSyncStatus('idle');
+        setSyncProgress(null);
+      }
+    },
+    [syncHotelForDates, waitWhilePausedOrCooldown]
+  );
 
-  const wibTodayRef = useRef(wibToday);
-  wibTodayRef.current = wibToday;
-  const hotelsRef = useRef(hotels);
-  hotelsRef.current = hotels;
-  const inspectorTargetRef = useRef(inspectorTarget);
-  inspectorTargetRef.current = inspectorTarget;
-  const runSyncTasksRef = useRef(runSyncTasks);
-  runSyncTasksRef.current = runSyncTasks;
+  const handlePauseSync = useCallback(() => {
+    if (syncStatusRef.current === 'idle') return;
+    isPausedRef.current = true;
+    setSyncStatus('paused');
+  }, []);
+
+  const handleResumeSync = useCallback(() => {
+    if (syncStatusRef.current !== 'paused') return;
+    isPausedRef.current = false;
+    setSyncStatus(cooldownUntilRef.current > Date.now() ? 'cooldown' : 'running');
+    releasePauseWaiters();
+  }, [releasePauseWaiters]);
+
+  const handleCancelSync = useCallback(() => {
+    syncRunIdRef.current += 1;
+    isPausedRef.current = false;
+    cooldownUntilRef.current = 0;
+    releasePauseWaiters();
+    setSyncStatus('idle');
+    setSyncProgress(null);
+  }, [releasePauseWaiters]);
+
+  // Derived Parity Maps, City Filter & Pagination
+  const resultsByHotelId = useMemo(() => {
+    const map: Record<string, HotelParityResult> = {};
+    for (const hotel of hotels) {
+      const res = resultsByKey[makeResultKey(hotel.id, checkIn, checkOut)];
+      if (res) map[hotel.id] = res;
+    }
+    return map;
+  }, [checkIn, checkOut, hotels, resultsByKey]);
+
+  const anyHorizonDisparityHotelIds = useMemo(() => {
+    const set = new Set<string>();
+    for (const hotel of hotels) {
+      const activeRes = resultsByHotelId[hotel.id];
+      if (activeRes?.status === 'DISPARITY') {
+        set.add(hotel.id);
+        continue;
+      }
+      for (const h of horizons) {
+        const res = resultsByKey[makeResultKey(hotel.id, h.checkIn, h.checkOut)];
+        if (res?.status === 'DISPARITY') {
+          set.add(hotel.id);
+          break;
+        }
+      }
+    }
+    return set;
+  }, [horizons, hotels, resultsByHotelId, resultsByKey]);
+
+  const cityCounts = useMemo(() => computeCityCounts(hotels), [hotels]);
+
+  const cityHotels = useMemo(() => {
+    if (selectedCity === 'ALL') return hotels;
+    const lower = selectedCity.trim().toLowerCase();
+    return hotels.filter((h) => h.city.trim().toLowerCase() === lower);
+  }, [hotels, selectedCity]);
+
+  const filteredHotels = useMemo(
+    () =>
+      filterHotelsPortfolio({
+        hotels,
+        resultsByHotelId,
+        anyHorizonDisparityHotelIds,
+        activeStatusFilter: activeFilter,
+        selectedCity,
+        searchQuery,
+        onlyDisparityToggle: onlyDisparityHotels,
+      }),
+    [
+      activeFilter,
+      anyHorizonDisparityHotelIds,
+      hotels,
+      onlyDisparityHotels,
+      resultsByHotelId,
+      searchQuery,
+      selectedCity,
+    ]
+  );
+
+  const pagination = useMemo(
+    () => paginateList(filteredHotels, currentPage, pageSize),
+    [filteredHotels, currentPage, pageSize]
+  );
+
+  useEffect(() => {
+    if (pagination.currentPage !== currentPage) {
+      setCurrentPage(pagination.currentPage);
+    }
+  }, [pagination.currentPage, currentPage]);
+
+  const handleStartWaveSync = useCallback(() => {
+    if (syncStatusRef.current !== 'idle' || hotels.length === 0 || dateError) return;
+    const targetHotels =
+      syncScope === 'page'
+        ? pagination.pageItems
+        : syncScope === 'city'
+        ? cityHotels
+        : hotels;
+    if (targetHotels.length === 0) return;
+
+    const { tasks, skippedFreshCount } = buildWaveSyncTasks({
+      hotels: targetHotels,
+      horizons,
+      activeCheckIn: checkIn,
+      activeCheckOut: checkOut,
+      resultsByKey,
+      forceRefresh: false,
+    });
+
+    void runWaveSyncQueue(tasks, skippedFreshCount, false);
+  }, [
+    checkIn,
+    checkOut,
+    cityHotels,
+    dateError,
+    horizons,
+    hotels,
+    pagination.pageItems,
+    resultsByKey,
+    runWaveSyncQueue,
+    syncScope,
+  ]);
+
+  const handleSyncSingleHotelAllHorizons = useCallback(
+    async (hotel: HotelPortfolioItem) => {
+      if (dateError || syncStatusRef.current !== 'idle') return;
+      const { tasks, skippedFreshCount } = buildWaveSyncTasks({
+        hotels: [hotel],
+        horizons,
+        activeCheckIn: checkIn,
+        activeCheckOut: checkOut,
+        resultsByKey,
+        forceRefresh: false,
+      });
+      if (tasks.length === 0) {
+        // Force refresh H0 if everything was cached
+        await syncHotelForDates(hotel, checkIn, checkOut, true);
+        return;
+      }
+      await runWaveSyncQueue(tasks, skippedFreshCount, false);
+    },
+    [checkIn, checkOut, dateError, horizons, resultsByKey, runWaveSyncQueue, syncHotelForDates]
+  );
 
   // Automatic 00:00 WIB (Asia/Jakarta) midnight rollover watcher
+  const wibTodayRef = useRef(wibToday);
+  wibTodayRef.current = wibToday;
+  const inspectorTargetRef = useRef(inspectorTarget);
+  inspectorTargetRef.current = inspectorTarget;
+
   useEffect(() => {
     const checkRollover = () => {
       const latestWibToday = getJakartaDateString();
@@ -439,12 +664,6 @@ export default function App() {
           checkOut: nextCheckOut,
         });
       }
-
-      const nextHorizons = getHorizonWindows(latestWibToday);
-      const tasks = buildSyncTasks(hotelsRef.current, nextCheckIn, nextCheckOut, nextHorizons);
-      if (tasks.length > 0 && !isSyncingAllRef.current) {
-        void runSyncTasksRef.current(tasks, false);
-      }
     };
 
     const intervalId = window.setInterval(checkRollover, 15000);
@@ -464,34 +683,65 @@ export default function App() {
     };
   }, []);
 
-  const handleAddHotels = (items: Array<{ name: string; city: string; propertyToken?: string }>) => {
-    const existingNames = new Set(
-      hotels.map((h) => `${h.name.toLowerCase()}::${h.city.toLowerCase()}`)
+  // Portfolio Management + CSV / JSON Import & Export
+  const handleAddHotels = (
+    items: Array<{ name: string; city: string; entityId?: string }>
+  ) => {
+    const merged = mergeImportedHotels(hotels, items);
+    if (merged.addedCount === 0 && merged.updatedCount === 0) {
+      setPortfolioFeedback('Semua hotel tersebut sudah ada di portofolio.');
+      return;
+    }
+    setHotels(merged.nextHotels);
+    setPortfolioFeedback(
+      `Portofolio diperbarui: ${merged.addedCount} hotel ditambahkan, ${merged.updatedCount} diperbarui.`
     );
-    const additions: HotelPortfolioItem[] = [];
-
-    for (const item of items) {
-      const key = `${item.name.toLowerCase()}::${item.city.toLowerCase()}`;
-      if (!existingNames.has(key)) {
-        existingNames.add(key);
-        additions.push({
-          id: `hotel-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
-          name: item.name,
-          city: item.city,
-          propertyToken: item.propertyToken,
-        });
-      }
-    }
-
-    if (additions.length === 0) return;
-
-    setHotels((prev) => [...prev, ...additions]);
-
-    if (!dateError) {
-      const tasks = buildSyncTasks(additions, checkIn, checkOut, horizons);
-      void runSyncTasks(tasks, false);
-    }
   };
+
+  const handleImportPortfolioFile = useCallback(
+    async (file: File) => {
+      try {
+        const text = await file.text();
+        const isJson =
+          file.name.toLowerCase().endsWith('.json') ||
+          text.trimStart().startsWith('[') ||
+          text.trimStart().startsWith('{');
+        const rows = isJson ? parseJsonHotels(text) : parseCsvHotels(text);
+        if (rows.length === 0) {
+          setPortfolioFeedback('Tidak ada baris hotel valid yang ditemukan dalam file.');
+          return;
+        }
+        const merged = mergeImportedHotels(hotels, rows);
+        setHotels(merged.nextHotels);
+        setCurrentPage(1);
+        setPortfolioFeedback(
+          `Impor ${isJson ? 'JSON' : 'CSV'} selesai: ${merged.addedCount} hotel baru, ${merged.updatedCount} entityId diperbarui, ${merged.skippedCount} duplikat dilewati (Total: ${merged.nextHotels.length} hotel).`
+        );
+      } catch (err) {
+        setPortfolioFeedback(
+          err instanceof Error ? err.message : 'Gagal membaca file CSV/JSON portofolio.'
+        );
+      }
+    },
+    [hotels]
+  );
+
+  const handleExportCsv = useCallback(() => {
+    const csv = `\uFEFF${exportHotelsToCsv(hotels)}`;
+    downloadTextFile(csv, `daftar-hotel-parity-${wibToday}.csv`, 'text/csv;charset=utf-8');
+    setPortfolioFeedback(`Berhasil mengekspor ${hotels.length} hotel ke CSV.`);
+  }, [hotels, wibToday]);
+
+  const handleExportJson = useCallback(() => {
+    const json = exportHotelsToJson(hotels);
+    downloadTextFile(json, `daftar-hotel-parity-${wibToday}.json`, 'application/json');
+    setPortfolioFeedback(`Berhasil mengekspor ${hotels.length} hotel ke JSON.`);
+  }, [hotels, wibToday]);
+
+  const handleDownloadCsvTemplate = useCallback(() => {
+    const sample = `\uFEFF${buildCsvTemplateSample()}`;
+    downloadTextFile(sample, 'template-import-hotel.csv', 'text/csv;charset=utf-8');
+  }, []);
 
   const handleDeleteHotel = (hotelId: string) => {
     setHotels((prev) => prev.filter((h) => h.id !== hotelId));
@@ -502,6 +752,8 @@ export default function App() {
 
   const handleResetDefaults = () => {
     setHotels(DEFAULT_HOTELS);
+    setSelectedCity('ALL');
+    setCurrentPage(1);
   };
 
   const handleUpdateWhatsapp = (hotelId: string, whatsappNumber: string) => {
@@ -536,18 +788,9 @@ export default function App() {
     }
   };
 
-  const resultsByHotelId = useMemo(() => {
-    const map: Record<string, HotelParityResult> = {};
-    for (const hotel of hotels) {
-      const res = resultsByKey[makeResultKey(hotel.id, checkIn, checkOut)];
-      if (res) map[hotel.id] = res;
-    }
-    return map;
-  }, [checkIn, checkOut, hotels, resultsByKey]);
-
   const syncingHotelIds = useMemo(() => {
     const map: Record<string, boolean> = {};
-    for (const hotel of hotels) {
+    for (const hotel of pagination.pageItems) {
       const activeSyncing = syncingKeys[makeResultKey(hotel.id, checkIn, checkOut)];
       const horizonSyncing = horizons.some(
         (h) => syncingKeys[makeResultKey(hotel.id, h.checkIn, h.checkOut)]
@@ -557,7 +800,7 @@ export default function App() {
       }
     }
     return map;
-  }, [checkIn, checkOut, horizons, hotels, syncingKeys]);
+  }, [checkIn, checkOut, horizons, pagination.pageItems, syncingKeys]);
 
   const summary = useMemo(
     () => computeParitySummary(hotels, resultsByHotelId),
@@ -637,6 +880,7 @@ export default function App() {
     return entries;
   }, [horizons, resultsByKey, screenshotsByKey, selectedHotel]);
 
+  // Strict 1-by-1 sequential on-demand screenshot capture for Panel Detail
   const handleCaptureMissingDisparityScreenshots = useCallback(
     async (hotel: HotelPortfolioItem, entries: DisparityReportEntry[]) => {
       const missing = entries.filter(
@@ -644,22 +888,14 @@ export default function App() {
       );
       const targets = missing.length > 0 ? missing : entries;
       const forceRefresh = missing.length === 0;
-      const queue = [...targets];
-      const workerCount = Math.min(2, queue.length);
-      await Promise.all(
-        Array.from({ length: workerCount }, async () => {
-          while (queue.length > 0) {
-            const next = queue.shift();
-            if (!next) break;
-            await captureHotelScreenshot(
-              hotel,
-              next.result.checkIn,
-              next.result.checkOut,
-              forceRefresh
-            );
-          }
-        })
-      );
+      for (const next of targets) {
+        await captureHotelScreenshot(
+          hotel,
+          next.result.checkIn,
+          next.result.checkOut,
+          forceRefresh
+        );
+      }
     },
     [captureHotelScreenshot, screenshotsByKey]
   );
@@ -671,6 +907,7 @@ export default function App() {
         onOpenManageHotels={() => setIsManageModalOpen(true)}
         onSelectFilter={(filter) => {
           setActiveFilter(filter);
+          setCurrentPage(1);
           document.getElementById('matrix-parity')?.scrollIntoView({ behavior: 'smooth' });
         }}
       />
@@ -684,22 +921,33 @@ export default function App() {
           onSelectHorizon={handleSelectHorizon}
           onChangeCheckIn={handleChangeCheckIn}
           onChangeCheckOut={setCheckOut}
-          autoSyncSeconds={autoSyncSeconds}
-          onChangeAutoSync={setAutoSyncSeconds}
-          nextAutoSyncSeconds={nextAutoSyncSeconds}
-          isSyncingAll={isSyncingAll}
+          syncScope={syncScope}
+          onChangeSyncScope={setSyncScope}
+          syncStatus={syncStatus}
           syncProgress={syncProgress}
-          onSyncAll={() => {
-            void handleSyncAll(true);
-          }}
+          onStartWaveSync={handleStartWaveSync}
+          onPauseSync={handlePauseSync}
+          onResumeSync={handleResumeSync}
+          onCancelSync={handleCancelSync}
+          selectedCity={selectedCity}
+          pageHotelCount={pagination.pageItems.length}
+          cityHotelCount={cityHotels.length}
           hotelCount={hotels.length}
           dateError={dateError}
+          onImportPortfolioFile={(file) => {
+            void handleImportPortfolioFile(file);
+          }}
+          onExportCsv={handleExportCsv}
+          onExportJson={handleExportJson}
+          portfolioFeedback={portfolioFeedback}
         />
 
         <SummaryStrip summary={summary} />
 
         <ParityMatrixTable
           hotels={hotels}
+          filteredHotels={filteredHotels}
+          paginatedHotels={pagination.pageItems}
           horizons={horizons}
           activeCheckIn={checkIn}
           activeCheckOut={checkOut}
@@ -709,14 +957,42 @@ export default function App() {
           syncingKeys={syncingKeys}
           selectedHotelId={inspectorTarget?.hotelId ?? null}
           activeFilter={activeFilter}
+          selectedCity={selectedCity}
+          cityCounts={cityCounts}
+          onlyDisparityHotels={onlyDisparityHotels}
+          disparityHotelsCount={anyHorizonDisparityHotelIds.size}
           searchQuery={searchQuery}
-          onChangeFilter={setActiveFilter}
-          onChangeSearch={setSearchQuery}
+          currentPage={pagination.currentPage}
+          totalPages={pagination.totalPages}
+          pageSize={pageSize}
+          startIndex={pagination.startIndex}
+          endIndex={pagination.endIndex}
+          onChangeFilter={(f) => {
+            setActiveFilter(f);
+            setCurrentPage(1);
+          }}
+          onChangeCity={(city) => {
+            setSelectedCity(city);
+            setCurrentPage(1);
+          }}
+          onToggleOnlyDisparity={() => {
+            setOnlyDisparityHotels((prev) => !prev);
+            setCurrentPage(1);
+          }}
+          onChangeSearch={(q) => {
+            setSearchQuery(q);
+            setCurrentPage(1);
+          }}
+          onChangePage={setCurrentPage}
+          onChangePageSize={(size) => {
+            setPageSize(size);
+            setCurrentPage(1);
+          }}
           onSelectHotel={(id) =>
             setInspectorTarget({ hotelId: id, checkIn, checkOut })
           }
           onSyncHotel={(hotel) => {
-            void handleSyncHotelAllHorizons(hotel);
+            void handleSyncSingleHotelAllHorizons(hotel);
           }}
           onSelectHorizonDate={handleSelectHorizon}
           onInspectHorizonCell={handleInspectHorizonCell}
@@ -728,7 +1004,7 @@ export default function App() {
 
       <footer className="max-w-[1480px] w-full mx-auto px-4 sm:px-6 py-4 text-xs text-slate-500 flex flex-wrap items-center justify-between gap-2 border-t border-slate-200/80">
         <span>Tiket.com Account Management · Hotel Rate Parity Dashboard (Pasar Indonesia · IDR)</span>
-        <span>Klik baris hotel atau sel horizon (H0–H+30) untuk detail OTA & laporan Email / WhatsApp.</span>
+        <span>Klik baris hotel atau sel horizon (H0–H+30) untuk detail OTA, Force Refresh, & laporan Email / WhatsApp.</span>
       </footer>
 
       <InspectorDrawer
@@ -794,6 +1070,10 @@ export default function App() {
         onAddHotels={handleAddHotels}
         onDeleteHotel={handleDeleteHotel}
         onResetDefaults={handleResetDefaults}
+        onImportPortfolioFile={handleImportPortfolioFile}
+        onExportCsv={handleExportCsv}
+        onExportJson={handleExportJson}
+        onDownloadCsvTemplate={handleDownloadCsvTemplate}
       />
     </div>
   );

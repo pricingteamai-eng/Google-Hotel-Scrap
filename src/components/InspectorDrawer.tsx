@@ -24,6 +24,9 @@ import {
   formatGapPercent,
   formatIDR,
   generateHotelReportMessage,
+  getHorizonOffset,
+  getHotelEntityId,
+  getTieredCacheLabel,
   isOfficialWebsiteRate,
   isSafeHttpUrl,
   makeResultKey,
@@ -173,7 +176,7 @@ export function InspectorDrawer({
       city: hotel.city,
       checkIn,
       checkOut,
-      propertyToken: hotel.propertyToken,
+      entityId: getHotelEntityId(hotel),
       googleHotelsUrl: fallbackGoogleUrl,
       rates: [],
       tiketPrice: null,
@@ -377,11 +380,11 @@ export function InspectorDrawer({
             <div className="text-xs text-slate-500 space-y-0.5">
               <div>
                 Sumber: <span className="font-medium text-slate-700">{sourceLabel}</span>
-                {result?.cached ? ' · Cache 30m' : ''}
+                {result?.cached ? ` · ${getTieredCacheLabel(getHorizonOffset(checkIn))}` : ''}
               </div>
-              {result?.propertyToken && (
+              {(result?.entityId || result?.propertyToken || getHotelEntityId(hotel)) && (
                 <div className="font-mono text-[11px] text-slate-400">
-                  Token: {result.propertyToken}
+                  Entity ID: {result?.entityId ?? result?.propertyToken ?? getHotelEntityId(hotel)}
                 </div>
               )}
             </div>
@@ -397,7 +400,7 @@ export function InspectorDrawer({
                   className={`w-3.5 h-3.5 text-[#0064D2] ${isSyncing ? 'animate-spin' : ''}`}
                   aria-hidden="true"
                 />
-                <span>{isSyncing ? 'Menarik...' : 'Sync Ulang'}</span>
+                <span>{isSyncing ? 'Menarik...' : 'Force Refresh'}</span>
               </button>
 
               <button

@@ -1,5 +1,11 @@
 export type ParityStatus = 'WIN' | 'PARITY' | 'DISPARITY' | 'SOLD_OUT';
 
+export type SyncScope = 'page' | 'city' | 'all';
+
+export type SyncEngineStatus = 'idle' | 'running' | 'paused' | 'cooldown';
+
+export type PageSizeOption = 15 | 25 | 50;
+
 export interface OtaRate {
   otaName: string;
   price: number;
@@ -14,6 +20,8 @@ export interface HotelPortfolioItem {
   id: string;
   name: string;
   city: string;
+  entityId?: string;
+  /** @deprecated legacy alias migrated automatically to entityId */
   propertyToken?: string;
   whatsappNumber?: string;
 }
@@ -24,6 +32,8 @@ export interface HotelParityResult {
   city: string;
   checkIn: string;
   checkOut: string;
+  entityId?: string;
+  /** @deprecated legacy alias migrated automatically to entityId */
   propertyToken?: string;
   googleHotelsUrl: string;
   rates: OtaRate[];
@@ -38,6 +48,8 @@ export interface HotelParityResult {
   status: ParityStatus;
   source: 'rpc' | 'html_fallback' | 'cache' | 'error';
   cached: boolean;
+  cacheTtlMs?: number;
+  rateLimited?: boolean;
   fetchedAt: string;
   error?: string;
 }
@@ -59,6 +71,8 @@ export interface HotelScreenshotResult {
   city: string;
   checkIn: string;
   checkOut: string;
+  entityId?: string;
+  /** @deprecated legacy alias migrated automatically to entityId */
   propertyToken?: string;
   googleHotelsUrl: string;
   imageDataUrl: string;

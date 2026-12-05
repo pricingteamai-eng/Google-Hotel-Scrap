@@ -1,8 +1,25 @@
-import { useEffect, useRef } from 'react';
-import { Calendar, RefreshCw, Clock } from 'lucide-react';
+import { useEffect, useRef, type ChangeEvent } from 'react';
+import {
+  Calendar,
+  Download,
+  Pause,
+  Play,
+  RefreshCw,
+  Square,
+  Upload,
+} from 'lucide-react';
+import type { SyncEngineStatus, SyncScope } from '../types/parity.ts';
 import { formatDateIndonesian, type HorizonWindow } from '../utils/parity.ts';
 
-export type AutoSyncIntervalSeconds = 0 | 10 | 30 | 60 | 300 | 900 | 1800;
+export interface WaveSyncProgress {
+  completed: number;
+  total: number;
+  skippedFresh: number;
+  activeWave: 1 | 2;
+  currentHotelName?: string;
+  etaSeconds: number | null;
+  cooldownSecondsRemaining: number | null;
+}
 
 interface WorkspaceToolbarProps {
   wibToday: string;
@@ -12,14 +29,31 @@ interface WorkspaceToolbarProps {
   onSelectHorizon: (horizon: HorizonWindow) => void;
   onChangeCheckIn: (date: string) => void;
   onChangeCheckOut: (date: string) => void;
-  autoSyncSeconds: AutoSyncIntervalSeconds;
-  onChangeAutoSync: (seconds: AutoSyncIntervalSeconds) => void;
-  nextAutoSyncSeconds: number | null;
-  isSyncingAll: boolean;
-  syncProgress: { completed: number; total: number; currentHotelName?: string } | null;
-  onSyncAll: () => void;
+  syncScope: SyncScope;
+  onChangeSyncScope: (scope: SyncScope) => void;
+  syncStatus: SyncEngineStatus;
+  syncProgress: WaveSyncProgress | null;
+  onStartWaveSync: () => void;
+  onPauseSync: () => void;
+  onResumeSync: () => void;
+  onCancelSync: () => void;
+  selectedCity: string;
+  pageHotelCount: number;
+  cityHotelCount: number;
   hotelCount: number;
   dateError: string | null;
+  onImportPortfolioFile: (file: File) => void;
+  onExportCsv: () => void;
+  onExportJson: () => void;
+  portfolioFeedback: string | null;
+}
+
+function formatEta(seconds: number | null): string {
+  if (seconds == null || !Number.isFinite(seconds) || seconds <= 0) return 'menghitung...';
+  if (seconds < 60) return `~${Math.ceil(seconds)} dtk`;
+  const mins = Math.floor(seconds / 60);
+  const secs = Math.round(seconds % 60);
+  return secs > 0 ? `~${mins} mnt ${secs} dtk` : `~${mins} mnt`;
 }
 
 export function WorkspaceToolbar({
@@ -30,26 +64,32 @@ export function WorkspaceToolbar({
   onSelectHorizon,
   onChangeCheckIn,
   onChangeCheckOut,
-  autoSyncSeconds,
-  onChangeAutoSync,
-  nextAutoSyncSeconds,
-  isSyncingAll,
+  syncScope,
+  onChangeSyncScope,
+  syncStatus,
   syncProgress,
-  onSyncAll,
+  onStartWaveSync,
+  onPauseSync,
+  onResumeSync,
+  onCancelSync,
+  selectedCity,
+  pageHotelCount,
+  cityHotelCount,
   hotelCount,
   dateError,
+  onImportPortfolioFile,
+  onExportCsv,
+  onExportJson,
+  portfolioFeedback,
 }: WorkspaceToolbarProps) {
   const stripRef = useRef<HTMLDivElement | null>(null);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+
+  const isQueueActive = syncStatus !== 'idle';
   const progressPercent =
     syncProgress && syncProgress.total > 0
       ? Math.round((syncProgress.completed / syncProgress.total) * 100)
       : 0;
-
-  const formatCountdown = (seconds: number) => {
-    const m = Math.floor(seconds / 60);
-    const s = seconds % 60;
-    return `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
-  };
 
   useEffect(() => {
     const container = stripRef.current;
@@ -64,25 +104,71 @@ export function WorkspaceToolbar({
     .map((offset) => horizons.find((h) => h.offset === offset))
     .filter((h): h is HorizonWindow => Boolean(h));
 
+  const handleFileChange = (e: ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (file) {
+      onImportPortfolioFile(file);
+    }
+    e.target.value = '';
+  };
+
   return (
     <section
-      aria-label="Kontrol jadwal dan sinkronisasi"
+      aria-label="Kontrol jadwal, portofolio, dan sinkronisasi"
       className="bg-white border border-slate-200 rounded-xl p-4 sm:p-5"
     >
-      <div className="flex flex-col xl:flex-row xl:items-end justify-between gap-4">
+      <div className="flex flex-col xl:flex-row xl:items-end justify-between gap-3">
         {/* Title & Context */}
-        <div className="space-y-1 min-w-0">
-          <h1 className="font-display text-xl sm:text-2xl font-bold tracking-tight text-slate-900">
-            Hotel Rate Parity Monitor
-          </h1>
+        <div className="space-y-1.5 min-w-0">
+          <div className="flex flex-wrap items-center gap-2.5">
+            <h1 className="font-display text-xl sm:text-2xl font-bold tracking-tight text-slate-900 whitespace-nowrap">
+              Hotel Rate Parity Monitor
+            </h1>
+            <div className="flex items-center gap-1.5 shrink-0">
+              <input
+                ref={fileInputRef}
+                type="file"
+                accept=".csv,.json,text/csv,application/json"
+                onChange={handleFileChange}
+                className="sr-only"
+                aria-label="Unggah file CSV atau JSON daftar hotel"
+              />
+              <button
+                type="button"
+                onClick={() => fileInputRef.current?.click()}
+                className="h-7 px-2.5 inline-flex items-center gap-1.5 text-[11px] font-semibold text-[#0064D2] bg-[#EEF6FF] hover:bg-[#DCEBFF] rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+              >
+                <Upload className="w-3 h-3" aria-hidden="true" />
+                <span>Import CSV/JSON</span>
+              </button>
+              <button
+                type="button"
+                onClick={onExportCsv}
+                disabled={hotelCount === 0}
+                className="h-7 px-2 inline-flex items-center gap-1 text-[11px] font-semibold text-slate-700 bg-white border border-slate-300 hover:bg-slate-50 disabled:opacity-50 rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+              >
+                <Download className="w-3 h-3 text-slate-500" aria-hidden="true" />
+                <span>CSV</span>
+              </button>
+              <button
+                type="button"
+                onClick={onExportJson}
+                disabled={hotelCount === 0}
+                className="h-7 px-2 inline-flex items-center gap-1 text-[11px] font-semibold text-slate-700 bg-white border border-slate-300 hover:bg-slate-50 disabled:opacity-50 rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+              >
+                <Download className="w-3 h-3 text-slate-500" aria-hidden="true" />
+                <span>JSON</span>
+              </button>
+            </div>
+          </div>
           <p className="text-sm text-slate-600">
             Tarif live Tiket.com vs OTA kompetitor (Google Hotels IDR) · Hari ini (WIB):{' '}
-            <span className="font-semibold text-slate-800">{formatDateIndonesian(wibToday)}</span>
+            <span className="font-semibold text-slate-800 whitespace-nowrap">{formatDateIndonesian(wibToday)}</span>
           </p>
         </div>
 
-        {/* Date Pickers, Auto-Sync & Sync All */}
-        <div className="flex flex-wrap sm:flex-nowrap items-end gap-2.5 shrink-0">
+        {/* Date Pickers & 1-Klik Wave Sync Controls */}
+        <div className="flex flex-wrap lg:flex-nowrap items-end gap-2 shrink-0">
           <div className="flex flex-col gap-1">
             <label htmlFor="checkin-date" className="text-xs font-medium text-slate-600 flex items-center gap-1.5">
               <Calendar className="w-3.5 h-3.5 text-slate-400" aria-hidden="true" />
@@ -93,7 +179,7 @@ export function WorkspaceToolbar({
               type="date"
               value={checkIn}
               onChange={(e) => onChangeCheckIn(e.target.value)}
-              className="h-10 px-3 text-sm bg-white border border-slate-300 rounded-lg text-slate-900 tabular-nums focus:outline-none focus:border-[#0064D2] focus:ring-2 focus:ring-[#0064D2]/15"
+              className="h-10 w-[136px] px-2.5 text-sm bg-white border border-slate-300 rounded-lg text-slate-900 tabular-nums focus:outline-none focus:border-[#0064D2] focus:ring-2 focus:ring-[#0064D2]/15"
             />
           </div>
 
@@ -108,56 +194,94 @@ export function WorkspaceToolbar({
               value={checkOut}
               min={checkIn}
               onChange={(e) => onChangeCheckOut(e.target.value)}
-              className="h-10 px-3 text-sm bg-white border border-slate-300 rounded-lg text-slate-900 tabular-nums focus:outline-none focus:border-[#0064D2] focus:ring-2 focus:ring-[#0064D2]/15"
+              className="h-10 w-[136px] px-2.5 text-sm bg-white border border-slate-300 rounded-lg text-slate-900 tabular-nums focus:outline-none focus:border-[#0064D2] focus:ring-2 focus:ring-[#0064D2]/15"
             />
           </div>
 
           <div className="flex flex-col gap-1">
-            <label htmlFor="autosync-select" className="text-xs font-medium text-slate-600 flex items-center gap-1.5">
-              <Clock className="w-3.5 h-3.5 text-slate-400" aria-hidden="true" />
-              Auto-Sync
-              {autoSyncSeconds > 0 && nextAutoSyncSeconds !== null && (
-                <span className="font-mono text-[11px] text-[#0064D2] tabular-nums">
-                  ({formatCountdown(nextAutoSyncSeconds)})
-                </span>
-              )}
+            <label htmlFor="sync-scope-select" className="text-xs font-medium text-slate-600">
+              Cakupan Wave Sync
             </label>
             <select
-              id="autosync-select"
-              value={autoSyncSeconds}
-              onChange={(e) => onChangeAutoSync(Number(e.target.value) as AutoSyncIntervalSeconds)}
-              className="h-10 px-3 text-sm bg-white border border-slate-300 rounded-lg text-slate-900 focus:outline-none focus:border-[#0064D2] focus:ring-2 focus:ring-[#0064D2]/15 cursor-pointer"
+              id="sync-scope-select"
+              value={syncScope}
+              disabled={isQueueActive}
+              onChange={(e) => onChangeSyncScope(e.target.value as SyncScope)}
+              className="h-10 max-w-[225px] px-2.5 text-sm bg-white border border-slate-300 rounded-lg text-slate-900 disabled:bg-slate-50 disabled:text-slate-500 focus:outline-none focus:border-[#0064D2] focus:ring-2 focus:ring-[#0064D2]/15 cursor-pointer"
             >
-              <option value={0}>Nonaktif</option>
-              <option value={10}>Setiap 10 detik</option>
-              <option value={30}>Setiap 30 detik</option>
-              <option value={60}>Setiap 1 menit</option>
-              <option value={300}>Setiap 5 menit</option>
-              <option value={900}>Setiap 15 menit</option>
-              <option value={1800}>Setiap 30 menit</option>
+              <option value="page">Sync Halaman Ini ({pageHotelCount} hotel)</option>
+              <option value="city">
+                {selectedCity === 'ALL'
+                  ? `Sync Kota Terpilih (Semua: ${cityHotelCount})`
+                  : `Sync Kota Terpilih (${selectedCity}: ${cityHotelCount})`}
+              </option>
+              <option value="all">Sync Semua Hotel ({hotelCount} hotel)</option>
             </select>
           </div>
 
-          <button
-            type="button"
-            onClick={onSyncAll}
-            disabled={isSyncingAll || hotelCount === 0 || Boolean(dateError)}
-            className="h-10 px-5 inline-flex items-center justify-center gap-2 text-sm font-semibold text-white bg-[#0064D2] hover:bg-[#004BA0] disabled:bg-slate-300 disabled:cursor-not-allowed rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#0064D2]"
-          >
-            <RefreshCw
-              className={`w-4 h-4 ${isSyncingAll ? 'animate-spin' : ''}`}
-              aria-hidden="true"
-            />
-            <span>{isSyncingAll ? 'Menyinkronkan...' : 'Sync All'}</span>
-          </button>
+          {!isQueueActive ? (
+            <button
+              key="start-wave-sync-btn"
+              type="button"
+              onClick={onStartWaveSync}
+              disabled={hotelCount === 0 || Boolean(dateError)}
+              className="h-10 px-4 inline-flex items-center justify-center gap-2 text-sm font-semibold text-white bg-[#0064D2] hover:bg-[#004BA0] disabled:bg-slate-300 disabled:cursor-not-allowed rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#0064D2]"
+            >
+              <RefreshCw className="w-4 h-4" aria-hidden="true" />
+              <span>1-Klik Sync</span>
+            </button>
+          ) : (
+            <div className="flex items-center gap-2 shrink-0">
+              {syncStatus === 'paused' ? (
+                <button
+                  key="resume-wave-sync-btn"
+                  type="button"
+                  onClick={onResumeSync}
+                  className="h-10 px-3.5 inline-flex items-center justify-center gap-1.5 text-sm font-semibold text-white bg-[#0064D2] hover:bg-[#004BA0] rounded-lg whitespace-nowrap shrink-0 cursor-pointer"
+                >
+                  <Play className="w-4 h-4" aria-hidden="true" />
+                  <span>Resume</span>
+                </button>
+              ) : (
+                <button
+                  key="pause-wave-sync-btn"
+                  type="button"
+                  onClick={onPauseSync}
+                  className="h-10 px-3.5 inline-flex items-center justify-center gap-1.5 text-sm font-semibold text-slate-800 bg-amber-50 border border-amber-300 hover:bg-amber-100 rounded-lg whitespace-nowrap shrink-0 cursor-pointer"
+                >
+                  <Pause className="w-4 h-4 text-amber-700" aria-hidden="true" />
+                  <span>Pause</span>
+                </button>
+              )}
+
+              <button
+                key="cancel-wave-sync-btn"
+                type="button"
+                onClick={onCancelSync}
+                className="h-10 px-3 inline-flex items-center justify-center gap-1.5 text-sm font-semibold text-red-700 bg-red-50 border border-red-200 hover:bg-red-100 rounded-lg whitespace-nowrap shrink-0 cursor-pointer"
+              >
+                <Square className="w-3.5 h-3.5" aria-hidden="true" />
+                <span>Cancel</span>
+              </button>
+            </div>
+          )}
         </div>
       </div>
+
+      {portfolioFeedback && (
+        <div
+          role="status"
+          className="mt-3 px-3 py-2 text-xs font-medium text-[#004BA0] bg-[#EEF6FF] border border-[#BFD9FF] rounded-lg"
+        >
+          {portfolioFeedback}
+        </div>
+      )}
 
       {/* Quick Horizon Selector Row (H0 - H+30 Scrollable Strip + Quick Jump) */}
       <div className="mt-3.5 pt-3.5 border-t border-slate-100 space-y-2">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <span className="text-xs font-medium text-slate-500">
-            Horizon Cepat (H0–H+30 · Auto-reset 00:00 WIB):
+            Horizon Cepat (H0–H+30 · Auto-reset 00:00 WIB · Tiered Cache 2j / 6j / 18j):
           </span>
           <div className="flex flex-wrap items-center gap-1.5">
             {jumpMilestones.map((m) => (
@@ -209,18 +333,43 @@ export function WorkspaceToolbar({
         </p>
       )}
 
-      {/* Progress Bar during Sync All */}
-      {isSyncingAll && syncProgress && (
-        <div className="mt-4 pt-4 border-t border-slate-100" aria-live="polite">
-          <div className="flex items-center justify-between text-xs text-slate-600 mb-2">
-            <span className="truncate max-w-md">
-              Menarik tarif live Google Hotels
-              {syncProgress.currentHotelName ? `: ${syncProgress.currentHotelName}` : '...'}
-            </span>
-            <span className="font-mono font-medium text-slate-800 tabular-nums shrink-0">
-              {syncProgress.completed} / {syncProgress.total} slot ({progressPercent}%)
-            </span>
+      {/* Real-time Wave Sync Progress Bar */}
+      {isQueueActive && syncProgress && (
+        <div className="mt-4 pt-4 border-t border-slate-100 space-y-2" aria-live="polite">
+          <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-600">
+            <div className="flex items-center gap-2 min-w-0">
+              <span className="font-semibold text-[#0064D2] whitespace-nowrap shrink-0">
+                {syncProgress.activeWave === 1
+                  ? 'Wave 1 (Prioritas H0–H+6)'
+                  : 'Wave 2 (Lanjutan H+7–H+30)'}
+              </span>
+              <span aria-hidden="true">·</span>
+              <span className="truncate max-w-md">
+                {syncStatus === 'paused'
+                  ? 'Antrean dijeda'
+                  : syncStatus === 'cooldown'
+                  ? `Anti-429 Cool-down (${syncProgress.cooldownSecondsRemaining ?? 5} dtk)...`
+                  : syncProgress.currentHotelName
+                  ? `Menarik: ${syncProgress.currentHotelName}`
+                  : 'Menyiapkan antrean...'}
+              </span>
+            </div>
+
+            <div className="flex items-center gap-3 font-mono text-xs text-slate-800 tabular-nums shrink-0">
+              {syncProgress.skippedFresh > 0 && (
+                <span className="font-sans text-slate-500">
+                  {syncProgress.skippedFresh} cache segar dilewati
+                </span>
+              )}
+              <span className="font-semibold">
+                {syncProgress.completed} / {syncProgress.total} slot ({progressPercent}%)
+              </span>
+              <span className="font-sans text-slate-500">
+                Estimasi: {formatEta(syncProgress.etaSeconds)}
+              </span>
+            </div>
           </div>
+
           <div
             role="progressbar"
             aria-valuenow={progressPercent}
@@ -229,8 +378,14 @@ export function WorkspaceToolbar({
             className="w-full h-2 bg-slate-100 rounded-full overflow-hidden"
           >
             <div
-              className="h-full bg-[#0064D2] transition-all duration-200 rounded-full"
-              style={{ width: `${Math.max(progressPercent, 6)}%` }}
+              className={`h-full transition-all duration-200 rounded-full ${
+                syncStatus === 'paused'
+                  ? 'bg-amber-500'
+                  : syncStatus === 'cooldown'
+                  ? 'bg-amber-600'
+                  : 'bg-[#0064D2]'
+              }`}
+              style={{ width: `${Math.max(progressPercent, 4)}%` }}
             />
           </div>
         </div>

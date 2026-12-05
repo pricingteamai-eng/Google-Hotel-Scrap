@@ -179,7 +179,7 @@ export function DisparityScreenshotsModal({
       <div
         aria-hidden="true"
         onClick={onClose}
-        className="fixed inset-0 bg-slate-900/45 backdrop-blur-[1px]"
+        className="fixed inset-0 bg-slate-900/45"
       />
 
       <div

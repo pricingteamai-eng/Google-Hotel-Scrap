@@ -1,14 +1,25 @@
 import type { HotelParityResult, OtaRate } from '../src/types/parity.ts';
-import { calculateParityMetrics, isValidIsoDate } from '../src/utils/parity.ts';
+import {
+  calculateParityMetrics,
+  compute429BackoffMs,
+  computeRandomJitterMs,
+  extractEntityIdFromInput,
+  getHorizonOffset,
+  getJakartaDateString,
+  getTieredCacheTtlMs,
+  isValidIsoDate,
+  SYNC_JITTER_MAX_MS,
+  SYNC_JITTER_MIN_MS,
+} from '../src/utils/parity.ts';
 import {
   extractPropertyToken,
   parseAfInitDataCallbackHtml,
   parseBatchExecuteResponse,
 } from './googleHotelsParser.ts';
 
-const CACHE_TTL_MS = 30 * 60 * 1000; // 30 minutes
-const MAX_CONCURRENT_REQUESTS = 3;
+const MAX_CONCURRENT_REQUESTS = 2;
 const REQUEST_TIMEOUT_MS = 12000;
+const MAX_429_RETRIES_PER_CALL = 2;
 
 const BROWSER_HEADERS: Record<string, string> = {
   'User-Agent':
@@ -32,11 +43,21 @@ export class ConcurrencyLimiter {
   private readonly queue: Array<() => void> = [];
   private readonly maxConcurrent: number;
   private readonly minDelayMs: number;
+  private readonly maxDelayMs: number;
   private lastStartAt = 0;
+  private cooldownUntil = 0;
 
-  constructor(maxConcurrent: number, minDelayMs = 140) {
+  constructor(maxConcurrent: number, minDelayMs = 140, maxDelayMs = minDelayMs) {
     this.maxConcurrent = Math.max(1, maxConcurrent);
-    this.minDelayMs = minDelayMs;
+    this.minDelayMs = Math.max(0, minDelayMs);
+    this.maxDelayMs = Math.max(this.minDelayMs, maxDelayMs);
+  }
+
+  triggerCooldown(durationMs: number): void {
+    const until = Date.now() + Math.max(0, durationMs);
+    if (until > this.cooldownUntil) {
+      this.cooldownUntil = until;
+    }
   }
 
   async run<T>(task: () => Promise<T>): Promise<T> {
@@ -47,9 +68,18 @@ export class ConcurrencyLimiter {
     }
     this.activeCount++;
     try {
+      const now = Date.now();
+      if (this.cooldownUntil > now) {
+        await new Promise((r) => setTimeout(r, this.cooldownUntil - now));
+      }
+
+      const targetGapMs =
+        this.maxDelayMs > this.minDelayMs
+          ? computeRandomJitterMs(this.minDelayMs, this.maxDelayMs)
+          : this.minDelayMs;
       const elapsed = Date.now() - this.lastStartAt;
-      if (this.minDelayMs > 0 && elapsed < this.minDelayMs) {
-        await new Promise((r) => setTimeout(r, this.minDelayMs - elapsed));
+      if (this.lastStartAt > 0 && targetGapMs > 0 && elapsed < targetGapMs) {
+        await new Promise((r) => setTimeout(r, targetGapMs - elapsed));
       }
       this.lastStartAt = Date.now();
       return await task();
@@ -60,11 +90,17 @@ export class ConcurrencyLimiter {
     }
   }
 
-  getStats(): { activeCount: number; queuedCount: number; maxConcurrent: number } {
+  getStats(): {
+    activeCount: number;
+    queuedCount: number;
+    maxConcurrent: number;
+    cooldownRemainingMs: number;
+  } {
     return {
       activeCount: this.activeCount,
       queuedCount: this.queue.length,
       maxConcurrent: this.maxConcurrent,
+      cooldownRemainingMs: Math.max(0, this.cooldownUntil - Date.now()),
     };
   }
 }
@@ -72,14 +108,15 @@ export class ConcurrencyLimiter {
 interface CacheEntry<T> {
   value: T;
   expiresAt: number;
+  ttlMs: number;
 }
 
 export class TtlCache<T> {
   private readonly store = new Map<string, CacheEntry<T>>();
-  private readonly ttlMs: number;
+  private readonly defaultTtlMs: number;
 
-  constructor(ttlMs: number) {
-    this.ttlMs = ttlMs;
+  constructor(defaultTtlMs: number) {
+    this.defaultTtlMs = defaultTtlMs;
   }
 
   get(key: string): T | null {
@@ -92,10 +129,22 @@ export class TtlCache<T> {
     return entry.value;
   }
 
-  set(key: string, value: T): void {
+  getEntry(key: string): { value: T; ttlMs: number; expiresAt: number } | null {
+    const entry = this.store.get(key);
+    if (!entry) return null;
+    if (Date.now() > entry.expiresAt) {
+      this.store.delete(key);
+      return null;
+    }
+    return entry;
+  }
+
+  set(key: string, value: T, customTtlMs?: number): void {
+    const ttlMs = customTtlMs && customTtlMs > 0 ? customTtlMs : this.defaultTtlMs;
     this.store.set(key, {
       value,
-      expiresAt: Date.now() + this.ttlMs,
+      ttlMs,
+      expiresAt: Date.now() + ttlMs,
     });
   }
 
@@ -110,9 +159,13 @@ export class TtlCache<T> {
   }
 }
 
-export const googleRequestLimiter = new ConcurrencyLimiter(MAX_CONCURRENT_REQUESTS);
-const tokenCache = new TtlCache<string>(24 * 60 * 60 * 1000); // 24h token cache
-const rateCache = new TtlCache<Omit<HotelParityResult, 'hotelId' | 'cached'>>(CACHE_TTL_MS);
+export const googleRequestLimiter = new ConcurrencyLimiter(
+  MAX_CONCURRENT_REQUESTS,
+  SYNC_JITTER_MIN_MS,
+  SYNC_JITTER_MAX_MS
+);
+const tokenCache = new TtlCache<string>(24 * 60 * 60 * 1000); // 24h entityId resolution cache
+const rateCache = new TtlCache<Omit<HotelParityResult, 'hotelId' | 'cached'>>(2 * 60 * 60 * 1000);
 
 function toDateTuple(isoDate: string): [number, number, number] {
   const [y, m, d] = isoDate.split('-').map(Number);
@@ -184,9 +237,10 @@ export function buildGoogleHotelsEvidenceUrl(
   city: string,
   checkIn: string,
   checkOut: string,
-  propertyToken?: string
+  entityId?: string
 ): string {
-  if (propertyToken) {
+  const cleanEntityId = extractEntityIdFromInput(entityId);
+  if (cleanEntityId) {
     const params = new URLSearchParams({
       hl: 'id',
       gl: 'id',
@@ -196,7 +250,7 @@ export function buildGoogleHotelsEvidenceUrl(
       adults: '2',
       ts: buildGoogleTravelTsParam(checkIn, checkOut),
     });
-    return `https://www.google.com/travel/hotels/entity/${encodeURIComponent(propertyToken)}/prices?${params.toString()}`;
+    return `https://www.google.com/travel/hotels/entity/${encodeURIComponent(cleanEntityId)}/prices?${params.toString()}`;
   }
 
   const searchParams = new URLSearchParams({
@@ -225,12 +279,38 @@ function mergeOtaRates(primary: OtaRate[], fallback: OtaRate[]): OtaRate[] {
   return Array.from(merged.values()).sort((a, b) => a.price - b.price);
 }
 
+async function fetchWith429Backoff(
+  url: string,
+  buildInit: (attempt: number) => RequestInit
+): Promise<Response> {
+  let lastResponse: Response | null = null;
+  for (let attempt = 0; attempt <= MAX_429_RETRIES_PER_CALL; attempt++) {
+    const response = await googleRequestLimiter.run(() =>
+      fetch(url, {
+        ...buildInit(attempt),
+        signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+      })
+    );
+
+    if (response.status !== 429) {
+      return response;
+    }
+
+    lastResponse = response;
+    if (attempt < MAX_429_RETRIES_PER_CALL) {
+      const backoffMs = compute429BackoffMs(attempt, 3500, 20000);
+      googleRequestLimiter.triggerCooldown(backoffMs);
+      await new Promise((r) => setTimeout(r, backoffMs));
+    }
+  }
+
+  return lastResponse!;
+}
+
 const inFlightTokenResolves = new Map<string, Promise<string | null>>();
 
 /**
- * Stage 1: Resolve Google Travel propertyToken (Ch...) for a hotel name + city.
- * Deduplicates concurrent lookups for the same hotel+city so parallel horizon syncs
- * do not trigger duplicate Stage 1 Google Search requests or transient misses.
+ * Stage 1: Resolve Google Travel entityId (Ch...) once for a hotel name + city when missing.
  */
 export async function resolvePropertyToken(hotelName: string, city: string): Promise<string | null> {
   const cacheKey = `${hotelName.trim().toLowerCase()}::${city.trim().toLowerCase()}`;
@@ -247,26 +327,18 @@ export async function resolvePropertyToken(hotelName: string, city: string): Pro
     const url = `https://www.google.com/travel/search?q=${encodeURIComponent(query)}&gl=id&hl=id&curr=IDR`;
 
     for (let attempt = 0; attempt < 2; attempt++) {
-      const headers = attempt === 0 ? BROWSER_HEADERS : FALLBACK_BROWSER_HEADERS;
-      const response = await googleRequestLimiter.run(() =>
-        fetch(url, {
-          method: 'GET',
-          headers,
-          redirect: 'follow',
-          signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
-        })
-      );
+      const response = await fetchWith429Backoff(url, (retryIdx) => ({
+        method: 'GET',
+        headers: retryIdx % 2 === 0 && attempt === 0 ? BROWSER_HEADERS : FALLBACK_BROWSER_HEADERS,
+        redirect: 'follow',
+      }));
 
       if (response.status === 429) {
-        if (attempt === 0) {
-          await new Promise((r) => setTimeout(r, 350));
-          continue;
-        }
         throw new Error('HTTP_429_RATE_LIMIT');
       }
       if (!response.ok) {
         if (attempt === 0 && response.status >= 500) {
-          await new Promise((r) => setTimeout(r, 350));
+          await new Promise((r) => setTimeout(r, 500));
           continue;
         }
         throw new Error(`HTTP_${response.status}_TOKEN_RESOLVE`);
@@ -286,7 +358,7 @@ export async function resolvePropertyToken(hotelName: string, city: string): Pro
       }
 
       if (attempt === 0) {
-        await new Promise((r) => setTimeout(r, 350));
+        await new Promise((r) => setTimeout(r, 400));
       }
     }
 
@@ -301,47 +373,46 @@ export async function resolvePropertyToken(hotelName: string, city: string): Pro
   }
 }
 
+export const resolveEntityId = resolvePropertyToken;
+
 /**
- * Stage 2: Fetch live OTA prices via Google Travel internal batchexecute (rpcids=lvkpBc).
+ * Stage 2: Fetch live OTA prices via Google Travel batchexecute (rpcids=lvkpBc) locked to /travel/hotels/entity/{entityId}/prices.
  */
 async function fetchBatchExecuteRates(
-  propertyToken: string,
+  entityId: string,
   checkIn: string,
   checkOut: string
 ): Promise<OtaRate[]> {
   const checkInTuple = toDateTuple(checkIn);
   const checkOutTuple = toDateTuple(checkOut);
 
-  // Verified Google Travel lvkpBc RPC payload structure forcing IDR & exact dates
   const rpcPayload = [
     null,
     [null, null, null, 'IDR', [checkInTuple, checkOutTuple, 1, null, 0]],
     null,
-    propertyToken,
+    entityId,
   ];
 
   const fReq = JSON.stringify([[['lvkpBc', JSON.stringify(rpcPayload), null, 'generic']]]);
+  const sourcePath = `/travel/hotels/entity/${entityId}/prices`;
   const endpoint = `https://www.google.com/_/TravelFrontendUi/data/batchexecute?rpcids=lvkpBc&source-path=${encodeURIComponent(
-    `/travel/hotels/entity/${propertyToken}/prices`
+    sourcePath
   )}&hl=id&gl=id&curr=IDR`;
 
-  const response = await googleRequestLimiter.run(() =>
-    fetch(endpoint, {
-      method: 'POST',
-      headers: {
-        ...BROWSER_HEADERS,
-        Accept: '*/*',
-        'Content-Type': 'application/x-www-form-urlencoded;charset=UTF-8',
-        Origin: 'https://www.google.com',
-        Referer: `https://www.google.com/travel/hotels/entity/${encodeURIComponent(
-          propertyToken
-        )}/prices?hl=id&gl=id&curr=IDR`,
-        'X-Same-Domain': '1',
-      },
-      body: `f.req=${encodeURIComponent(fReq)}`,
-      signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
-    })
-  );
+  const response = await fetchWith429Backoff(endpoint, (retryIdx) => ({
+    method: 'POST',
+    headers: {
+      ...(retryIdx % 2 === 0 ? BROWSER_HEADERS : FALLBACK_BROWSER_HEADERS),
+      Accept: '*/*',
+      'Content-Type': 'application/x-www-form-urlencoded;charset=UTF-8',
+      Origin: 'https://www.google.com',
+      Referer: `https://www.google.com/travel/hotels/entity/${encodeURIComponent(
+        entityId
+      )}/prices?hl=id&gl=id&curr=IDR`,
+      'X-Same-Domain': '1',
+    },
+    body: `f.req=${encodeURIComponent(fReq)}`,
+  }));
 
   if (response.status === 429) {
     throw new Error('HTTP_429_RATE_LIMIT');
@@ -355,10 +426,10 @@ async function fetchBatchExecuteRates(
 }
 
 /**
- * Stage 3: HTML fallback using /travel/hotels/entity/{token}/prices and AF_initDataCallback (ds:1).
+ * Stage 3: HTML fallback locked directly to https://www.google.com/travel/hotels/entity/{entityId}/prices?hl=id&gl=id&curr=IDR
  */
 async function fetchHtmlFallbackRates(
-  propertyToken: string,
+  entityId: string,
   checkIn: string,
   checkOut: string
 ): Promise<OtaRate[]> {
@@ -369,23 +440,23 @@ async function fetchHtmlFallbackRates(
     checkin: checkIn,
     checkout: checkOut,
     adults: '2',
+    ts: buildGoogleTravelTsParam(checkIn, checkOut),
   });
 
   const url = `https://www.google.com/travel/hotels/entity/${encodeURIComponent(
-    propertyToken
+    entityId
   )}/prices?${params.toString()}`;
 
-  const response = await googleRequestLimiter.run(() =>
-    fetch(url, {
-      method: 'GET',
-      headers: {
-        ...BROWSER_HEADERS,
-        Referer: 'https://www.google.com/travel/search?gl=id&hl=id&curr=IDR',
-      },
-      redirect: 'follow',
-      signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
-    })
-  );
+  const response = await fetchWith429Backoff(url, (retryIdx) => ({
+    method: 'GET',
+    headers: {
+      ...(retryIdx % 2 === 0 ? BROWSER_HEADERS : FALLBACK_BROWSER_HEADERS),
+      Referer: `https://www.google.com/travel/hotels/entity/${encodeURIComponent(
+        entityId
+      )}/prices?hl=id&gl=id&curr=IDR`,
+    },
+    redirect: 'follow',
+  }));
 
   if (response.status === 429) {
     throw new Error('HTTP_429_RATE_LIMIT');
@@ -404,6 +475,8 @@ export interface SyncHotelInput {
   city: string;
   checkIn: string;
   checkOut: string;
+  entityId?: string;
+  /** @deprecated legacy alias */
   propertyToken?: string;
   forceRefresh?: boolean;
 }
@@ -418,63 +491,81 @@ export async function syncHotelParityLive(input: SyncHotelInput): Promise<HotelP
     throw new Error('Invalid hotel sync parameters');
   }
 
-  const normalizedKey = `${(input.propertyToken || `${hotelName}::${city}`).toLowerCase()}::${checkIn}::${checkOut}`;
+  let entityId =
+    extractEntityIdFromInput(input.entityId) ?? extractEntityIdFromInput(input.propertyToken);
+  const offset = getHorizonOffset(checkIn, getJakartaDateString());
+  const cacheTtlMs = getTieredCacheTtlMs(offset);
+  const normalizedKey = `${(entityId || `${hotelName}::${city}`).toLowerCase()}::${checkIn}::${checkOut}`;
 
   if (!input.forceRefresh) {
-    const cached = rateCache.get(normalizedKey);
-    if (cached) {
+    const cachedEntry = rateCache.getEntry(normalizedKey);
+    if (cachedEntry) {
       return {
-        ...cached,
+        ...cachedEntry.value,
         hotelId: input.hotelId,
         cached: true,
+        cacheTtlMs: cachedEntry.ttlMs,
       };
     }
   }
 
-  let propertyToken = input.propertyToken?.trim() || undefined;
   let source: HotelParityResult['source'] = 'rpc';
   let errorMsg: string | undefined;
+  let rateLimited = false;
   let rates: OtaRate[] = [];
 
   try {
-    // Stage 1: Resolve token if missing
-    if (!propertyToken) {
+    // Auto-resolve entityId once if empty
+    if (!entityId) {
       const resolved = await resolvePropertyToken(hotelName, city);
       if (resolved) {
-        propertyToken = resolved;
+        entityId = resolved;
       }
     }
 
-    if (propertyToken) {
-      // Stage 2: Hit batchexecute rpcids=lvkpBc
-      const rpcRates = await fetchBatchExecuteRates(propertyToken, checkIn, checkOut);
+    if (entityId) {
+      // Check entityId-keyed cache if resolved from empty input
+      const entityCacheKey = `${entityId.toLowerCase()}::${checkIn}::${checkOut}`;
+      if (!input.forceRefresh && entityCacheKey !== normalizedKey) {
+        const cachedByEntity = rateCache.getEntry(entityCacheKey);
+        if (cachedByEntity) {
+          return {
+            ...cachedByEntity.value,
+            hotelId: input.hotelId,
+            entityId,
+            propertyToken: entityId,
+            cached: true,
+            cacheTtlMs: cachedByEntity.ttlMs,
+          };
+        }
+      }
+
+      const rpcRates = await fetchBatchExecuteRates(entityId, checkIn, checkOut);
       rates = rpcRates;
 
       const hasTiketInRpc = rpcRates.some((r) => r.otaName === 'Tiket.com');
-
-      // Stage 3: Fallback HTML if RPC empty OR Tiket.com not listed
       if (rpcRates.length === 0 || !hasTiketInRpc) {
         try {
-          const htmlRates = await fetchHtmlFallbackRates(propertyToken, checkIn, checkOut);
+          const htmlRates = await fetchHtmlFallbackRates(entityId, checkIn, checkOut);
           if (htmlRates.length > 0) {
             rates = mergeOtaRates(rpcRates, htmlRates);
             source = 'html_fallback';
           }
         } catch (stage3Err) {
-          // Preserve valid RPC rates if Stage 3 HTML fallback encounters 429 or timeout
           if (rpcRates.length === 0) {
             throw stage3Err;
           }
         }
       }
     } else {
-      errorMsg = 'Token properti Google Hotels tidak ditemukan untuk kueri ini.';
+      errorMsg = 'Entity ID Google Hotels tidak ditemukan untuk hotel ini.';
     }
   } catch (err) {
     const rawMsg = err instanceof Error ? err.message : 'Unknown error';
     if (rawMsg === 'HTTP_429_RATE_LIMIT') {
+      rateLimited = true;
       errorMsg =
-        'Google Hotels membatasi sementara permintaan dari server (HTTP 429). Coba lagi beberapa saat.';
+        'Google Hotels membatasi sementara permintaan dari server (HTTP 429). Antrean melakukan jeda sebelum mencoba ulang.';
     } else {
       errorMsg = `Gagal mengambil data live Google Hotels (${rawMsg}).`;
     }
@@ -487,7 +578,7 @@ export async function syncHotelParityLive(input: SyncHotelInput): Promise<HotelP
     city,
     checkIn,
     checkOut,
-    propertyToken
+    entityId
   );
 
   const resultWithoutId: Omit<HotelParityResult, 'hotelId' | 'cached'> = {
@@ -495,7 +586,7 @@ export async function syncHotelParityLive(input: SyncHotelInput): Promise<HotelP
     city,
     checkIn,
     checkOut,
-    propertyToken,
+    ...(entityId ? { entityId, propertyToken: entityId } : {}),
     googleHotelsUrl,
     rates,
     tiketPrice: metrics.tiketPrice,
@@ -504,12 +595,17 @@ export async function syncHotelParityLive(input: SyncHotelInput): Promise<HotelP
     gapPercent: metrics.gapPercent,
     status: metrics.status,
     source: errorMsg && rates.length === 0 ? 'error' : source,
+    cacheTtlMs,
+    ...(rateLimited ? { rateLimited: true } : {}),
     fetchedAt: new Date().toISOString(),
     error: errorMsg,
   };
 
   if (rates.length > 0) {
-    rateCache.set(normalizedKey, resultWithoutId);
+    rateCache.set(normalizedKey, resultWithoutId, cacheTtlMs);
+    if (entityId) {
+      rateCache.set(`${entityId.toLowerCase()}::${checkIn}::${checkOut}`, resultWithoutId, cacheTtlMs);
+    }
   }
 
   return {
