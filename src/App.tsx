@@ -7,16 +7,19 @@ import { InspectorDrawer } from './components/InspectorDrawer.tsx';
 import { ManageHotelsModal } from './components/ManageHotelsModal.tsx';
 import { ParityMatrixTable, type ParityFilter } from './components/ParityMatrixTable.tsx';
 import { SummaryStrip } from './components/SummaryStrip.tsx';
+import { SupabaseStatusBanner } from './components/SupabaseStatusBanner.tsx';
 import { TopBar } from './components/TopBar.tsx';
 import {
   WorkspaceToolbar,
   type WaveSyncProgress,
 } from './components/WorkspaceToolbar.tsx';
 import type {
+  DashboardSnapshotResponse,
   HotelParityResult,
   HotelPortfolioItem,
   HotelScreenshotResult,
   PageSizeOption,
+  StorageStatus,
   SyncEngineStatus,
   SyncScope,
 } from './types/parity.ts';
@@ -27,7 +30,6 @@ import {
   computeCityCounts,
   computeParitySummary,
   computeRandomJitterMs,
-  DEFAULT_HOTELS,
   filterHotelsPortfolio,
   getHorizonWindows,
   getHotelEntityId,
@@ -45,29 +47,23 @@ import {
   downloadTextFile,
   exportHotelsToCsv,
   exportHotelsToJson,
-  mergeImportedHotels,
   parseCsvHotels,
   parseJsonHotels,
 } from './utils/portfolioIo.ts';
 import type { DisparityReportEntry } from './utils/report.ts';
-import {
-  loadStoredHotels,
-  loadStoredResultsByKey,
-  saveHotelsToStorage,
-  saveResultsToStorage,
-} from './utils/storage.ts';
 
 const MAX_CLIENT_CONCURRENCY = 2;
 const MAX_429_QUEUE_RETRIES = 3;
+const TAB_SYNC_THROTTLE_MS = 10000;
 
 export default function App() {
   const [wibToday, setWibToday] = useState<string>(() => getJakartaDateString());
   const horizons = useMemo(() => getHorizonWindows(wibToday), [wibToday]);
 
-  const [hotels, setHotels] = useState<HotelPortfolioItem[]>(loadStoredHotels);
-  const [resultsByKey, setResultsByKey] = useState<Record<string, HotelParityResult>>(() =>
-    loadStoredResultsByKey(getJakartaDateString())
-  );
+  const [hotels, setHotels] = useState<HotelPortfolioItem[]>([]);
+  const [resultsByKey, setResultsByKey] = useState<Record<string, HotelParityResult>>({});
+  const [storageStatus, setStorageStatus] = useState<StorageStatus | null>(null);
+  const [isLoadingDatabase, setIsLoadingDatabase] = useState<boolean>(true);
   const [checkIn, setCheckIn] = useState<string>(() => getJakartaDateString());
   const [checkOut, setCheckOut] = useState<string>(() =>
     addDaysToIsoDate(getJakartaDateString(), 1)
@@ -110,14 +106,6 @@ export default function App() {
     return null;
   }, [checkIn, checkOut]);
 
-  useEffect(() => {
-    saveHotelsToStorage(hotels);
-  }, [hotels]);
-
-  useEffect(() => {
-    saveResultsToStorage(resultsByKey, wibToday);
-  }, [resultsByKey, wibToday]);
-
   const resolvedEntityIdsRef = useRef<Record<string, string>>({});
   useEffect(() => {
     for (const h of hotels) {
@@ -127,6 +115,54 @@ export default function App() {
       }
     }
   }, [hotels]);
+
+  const lastDbFetchAtRef = useRef<number>(0);
+
+  const loadSnapshotFromServer = useCallback(async (showFeedback = false) => {
+    setIsLoadingDatabase(true);
+    try {
+      const res = await fetch('/api/hotels');
+      const data = (await res.json()) as DashboardSnapshotResponse & { error?: string };
+      if (!res.ok) {
+        throw new Error(data.error || `HTTP ${res.status}`);
+      }
+
+      lastDbFetchAtRef.current = Date.now();
+      const loadedHotels = Array.isArray(data.hotels) ? data.hotels : [];
+      const rawMap = data.resultsByKey && typeof data.resultsByKey === 'object' ? data.resultsByKey : {};
+      const reconciledMap: Record<string, HotelParityResult> = {};
+      for (const [k, v] of Object.entries(rawMap)) {
+        if (v && typeof v === 'object') {
+          reconciledMap[k] = reconcileParityResult(v);
+        }
+      }
+
+      setHotels(loadedHotels);
+      setResultsByKey(prunePastResults(reconciledMap, data.wibToday || getJakartaDateString()));
+      if (data.storageStatus) {
+        setStorageStatus(data.storageStatus);
+      }
+
+      if (showFeedback) {
+        setPortfolioFeedback(
+          `Data dimuat ulang dari ${
+            data.storageStatus?.ready ? 'Supabase' : 'server'
+          }: ${loadedHotels.length} hotel & ${Object.keys(reconciledMap).length} slot cache.`
+        );
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Gagal memuat data dari server.';
+      if (showFeedback) {
+        setPortfolioFeedback(msg);
+      }
+    } finally {
+      setIsLoadingDatabase(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    void loadSnapshotFromServer(false);
+  }, [loadSnapshotFromServer]);
 
   const syncHotelForDates = useCallback(
     async (
@@ -664,12 +700,22 @@ export default function App() {
           checkOut: nextCheckOut,
         });
       }
+
+      void fetch('/api/hotels/rollover-cleanup', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ wibToday: latestWibToday }),
+      }).catch(() => {});
     };
 
     const intervalId = window.setInterval(checkRollover, 15000);
     const handleVisibilityOrFocus = () => {
       if (document.visibilityState === 'visible') {
         checkRollover();
+        const elapsed = Date.now() - lastDbFetchAtRef.current;
+        if (syncStatusRef.current === 'idle' && elapsed >= TAB_SYNC_THROTTLE_MS) {
+          void loadSnapshotFromServer(false);
+        }
       }
     };
 
@@ -681,50 +727,100 @@ export default function App() {
       window.removeEventListener('focus', handleVisibilityOrFocus);
       document.removeEventListener('visibilitychange', handleVisibilityOrFocus);
     };
-  }, []);
+  }, [loadSnapshotFromServer]);
 
-  // Portfolio Management + CSV / JSON Import & Export
-  const handleAddHotels = (
+  // Portfolio Management + CSV / JSON Import & Export (Persisted to Supabase API)
+  const handleAddHotels = async (
     items: Array<{ name: string; city: string; entityId?: string }>
   ) => {
-    const merged = mergeImportedHotels(hotels, items);
-    if (merged.addedCount === 0 && merged.updatedCount === 0) {
-      setPortfolioFeedback('Semua hotel tersebut sudah ada di portofolio.');
-      return;
-    }
-    setHotels(merged.nextHotels);
-    setPortfolioFeedback(
-      `Portofolio diperbarui: ${merged.addedCount} hotel ditambahkan, ${merged.updatedCount} diperbarui.`
-    );
-  };
+    try {
+      const res = await fetch('/api/hotels', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ hotels: items }),
+      });
+      const data = (await res.json()) as {
+        hotels?: HotelPortfolioItem[];
+        addedCount?: number;
+        updatedCount?: number;
+        storageStatus?: StorageStatus;
+        error?: string;
+      };
+      if (!res.ok) {
+        throw new Error(data.error || `HTTP ${res.status}`);
+      }
 
-  const handleImportPortfolioFile = useCallback(
-    async (file: File) => {
-      try {
-        const text = await file.text();
-        const isJson =
-          file.name.toLowerCase().endsWith('.json') ||
-          text.trimStart().startsWith('[') ||
-          text.trimStart().startsWith('{');
-        const rows = isJson ? parseJsonHotels(text) : parseCsvHotels(text);
-        if (rows.length === 0) {
-          setPortfolioFeedback('Tidak ada baris hotel valid yang ditemukan dalam file.');
-          return;
-        }
-        const merged = mergeImportedHotels(hotels, rows);
-        setHotels(merged.nextHotels);
-        setCurrentPage(1);
+      if (Array.isArray(data.hotels)) {
+        setHotels(data.hotels);
+      }
+      if (data.storageStatus) {
+        setStorageStatus(data.storageStatus);
+      }
+      const addedCount = data.addedCount ?? 0;
+      const updatedCount = data.updatedCount ?? 0;
+      if (addedCount === 0 && updatedCount === 0) {
+        setPortfolioFeedback('Semua hotel tersebut sudah ada di portofolio.');
+      } else {
         setPortfolioFeedback(
-          `Impor ${isJson ? 'JSON' : 'CSV'} selesai: ${merged.addedCount} hotel baru, ${merged.updatedCount} entityId diperbarui, ${merged.skippedCount} duplikat dilewati (Total: ${merged.nextHotels.length} hotel).`
-        );
-      } catch (err) {
-        setPortfolioFeedback(
-          err instanceof Error ? err.message : 'Gagal membaca file CSV/JSON portofolio.'
+          `Portofolio diperbarui: ${addedCount} hotel ditambahkan, ${updatedCount} diperbarui.`
         );
       }
-    },
-    [hotels]
-  );
+    } catch (err) {
+      setPortfolioFeedback(
+        err instanceof Error ? err.message : 'Gagal menambahkan hotel ke database.'
+      );
+    }
+  };
+
+  const handleImportPortfolioFile = useCallback(async (file: File) => {
+    try {
+      const text = await file.text();
+      const isJson =
+        file.name.toLowerCase().endsWith('.json') ||
+        text.trimStart().startsWith('[') ||
+        text.trimStart().startsWith('{');
+      const rows = isJson ? parseJsonHotels(text) : parseCsvHotels(text);
+      if (rows.length === 0) {
+        setPortfolioFeedback('Tidak ada baris hotel valid yang ditemukan dalam file.');
+        return;
+      }
+
+      const res = await fetch('/api/hotels/import', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ hotels: rows }),
+      });
+      const data = (await res.json()) as {
+        hotels?: HotelPortfolioItem[];
+        addedCount?: number;
+        updatedCount?: number;
+        skippedCount?: number;
+        storageStatus?: StorageStatus;
+        error?: string;
+      };
+      if (!res.ok) {
+        throw new Error(data.error || `HTTP ${res.status}`);
+      }
+
+      const nextHotels = Array.isArray(data.hotels) ? data.hotels : [];
+      setHotels(nextHotels);
+      if (data.storageStatus) {
+        setStorageStatus(data.storageStatus);
+      }
+      setCurrentPage(1);
+      setPortfolioFeedback(
+        `Impor ${isJson ? 'JSON' : 'CSV'} selesai: ${data.addedCount ?? 0} hotel baru, ${
+          data.updatedCount ?? 0
+        } entityId diperbarui, ${data.skippedCount ?? 0} duplikat dilewati (Total: ${
+          nextHotels.length
+        } hotel).`
+      );
+    } catch (err) {
+      setPortfolioFeedback(
+        err instanceof Error ? err.message : 'Gagal mengimpor file CSV/JSON portofolio.'
+      );
+    }
+  }, []);
 
   const handleExportCsv = useCallback(() => {
     const csv = `\uFEFF${exportHotelsToCsv(hotels)}`;
@@ -743,23 +839,68 @@ export default function App() {
     downloadTextFile(sample, 'template-import-hotel.csv', 'text/csv;charset=utf-8');
   }, []);
 
-  const handleDeleteHotel = (hotelId: string) => {
+  const handleDeleteHotel = async (hotelId: string) => {
     setHotels((prev) => prev.filter((h) => h.id !== hotelId));
+    setResultsByKey((prev) => {
+      const next: Record<string, HotelParityResult> = {};
+      for (const [k, v] of Object.entries(prev)) {
+        if (v.hotelId !== hotelId) next[k] = v;
+      }
+      return next;
+    });
     if (inspectorTarget?.hotelId === hotelId) {
       setInspectorTarget(null);
     }
+
+    try {
+      const res = await fetch(`/api/hotels/${encodeURIComponent(hotelId)}`, {
+        method: 'DELETE',
+      });
+      const data = (await res.json()) as { storageStatus?: StorageStatus };
+      if (data.storageStatus) {
+        setStorageStatus(data.storageStatus);
+      }
+    } catch {
+      // Ignore background delete failure; next reload re-syncs DB
+    }
   };
 
-  const handleResetDefaults = () => {
-    setHotels(DEFAULT_HOTELS);
-    setSelectedCity('ALL');
-    setCurrentPage(1);
+  const handleResetDefaults = async () => {
+    try {
+      const res = await fetch('/api/hotels/reset-defaults', { method: 'POST' });
+      const data = (await res.json()) as {
+        hotels?: HotelPortfolioItem[];
+        storageStatus?: StorageStatus;
+        error?: string;
+      };
+      if (!res.ok) {
+        throw new Error(data.error || `HTTP ${res.status}`);
+      }
+      if (Array.isArray(data.hotels)) {
+        setHotels(data.hotels);
+      }
+      if (data.storageStatus) {
+        setStorageStatus(data.storageStatus);
+      }
+      setSelectedCity('ALL');
+      setCurrentPage(1);
+      setPortfolioFeedback('Portofolio dipulihkan ke 3 hotel default Bogor.');
+    } catch (err) {
+      setPortfolioFeedback(
+        err instanceof Error ? err.message : 'Gagal memulihkan daftar default.'
+      );
+    }
   };
 
   const handleUpdateWhatsapp = (hotelId: string, whatsappNumber: string) => {
     setHotels((prev) =>
       prev.map((h) => (h.id === hotelId ? { ...h, whatsappNumber } : h))
     );
+    void fetch(`/api/hotels/${encodeURIComponent(hotelId)}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ whatsappNumber }),
+    }).catch(() => {});
   };
 
   const handleChangeCheckIn = (nextCheckIn: string) => {
@@ -913,6 +1054,14 @@ export default function App() {
       />
 
       <main className="flex-1 w-full max-w-[1480px] mx-auto px-4 sm:px-6 py-6 space-y-5">
+        <SupabaseStatusBanner
+          storageStatus={storageStatus}
+          isReloading={isLoadingDatabase}
+          onReload={() => {
+            void loadSnapshotFromServer(true);
+          }}
+        />
+
         <WorkspaceToolbar
           wibToday={wibToday}
           checkIn={checkIn}
@@ -939,6 +1088,10 @@ export default function App() {
           }}
           onExportCsv={handleExportCsv}
           onExportJson={handleExportJson}
+          onReloadData={() => {
+            void loadSnapshotFromServer(true);
+          }}
+          isReloadingData={isLoadingDatabase}
           portfolioFeedback={portfolioFeedback}
         />
 

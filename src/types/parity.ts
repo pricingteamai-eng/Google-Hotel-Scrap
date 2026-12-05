@@ -81,3 +81,21 @@ export interface HotelScreenshotResult {
   cached: boolean;
   captureMode?: 'live_browser' | 'live_rate_sheet';
 }
+
+export interface StorageStatus {
+  mode: 'supabase' | 'memory';
+  configured: boolean;
+  ready: boolean;
+  missingEnv: boolean;
+  missingTables: boolean;
+  message: string;
+  sqlSetup: string;
+}
+
+export interface DashboardSnapshotResponse {
+  hotels: HotelPortfolioItem[];
+  resultsByKey: Record<string, HotelParityResult>;
+  wibToday: string;
+  prunedCount?: number;
+  storageStatus: StorageStatus;
+}

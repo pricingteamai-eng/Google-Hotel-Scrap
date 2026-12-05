@@ -12,9 +12,9 @@ interface ManageHotelsModalProps {
   isOpen: boolean;
   hotels: HotelPortfolioItem[];
   onClose: () => void;
-  onAddHotels: (items: Array<{ name: string; city: string; entityId?: string }>) => void;
-  onDeleteHotel: (hotelId: string) => void;
-  onResetDefaults: () => void;
+  onAddHotels: (items: Array<{ name: string; city: string; entityId?: string }>) => Promise<void> | void;
+  onDeleteHotel: (hotelId: string) => Promise<void> | void;
+  onResetDefaults: () => Promise<void> | void;
   onImportPortfolioFile: (file: File) => Promise<void> | void;
   onExportCsv: () => void;
   onExportJson: () => void;

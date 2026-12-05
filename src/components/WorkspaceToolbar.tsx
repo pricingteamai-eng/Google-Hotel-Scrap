@@ -45,6 +45,8 @@ interface WorkspaceToolbarProps {
   onImportPortfolioFile: (file: File) => void;
   onExportCsv: () => void;
   onExportJson: () => void;
+  onReloadData: () => void;
+  isReloadingData?: boolean;
   portfolioFeedback: string | null;
 }
 
@@ -80,6 +82,8 @@ export function WorkspaceToolbar({
   onImportPortfolioFile,
   onExportCsv,
   onExportJson,
+  onReloadData,
+  isReloadingData = false,
   portfolioFeedback,
 }: WorkspaceToolbarProps) {
   const stripRef = useRef<HTMLDivElement | null>(null);
@@ -124,7 +128,7 @@ export function WorkspaceToolbar({
             <h1 className="font-display text-xl sm:text-2xl font-bold tracking-tight text-slate-900 whitespace-nowrap">
               Hotel Rate Parity Monitor
             </h1>
-            <div className="flex items-center gap-1.5 shrink-0">
+            <div className="flex flex-wrap items-center gap-1.5">
               <input
                 ref={fileInputRef}
                 type="file"
@@ -158,6 +162,19 @@ export function WorkspaceToolbar({
               >
                 <Download className="w-3 h-3 text-slate-500" aria-hidden="true" />
                 <span>JSON</span>
+              </button>
+              <button
+                type="button"
+                onClick={onReloadData}
+                disabled={isReloadingData || isQueueActive}
+                title="Muat ulang daftar hotel & cache terbaru dari Supabase tanpa menembak Google Hotels"
+                className="h-7 px-2.5 inline-flex items-center gap-1 text-[11px] font-semibold text-slate-700 bg-white border border-slate-300 hover:bg-slate-50 disabled:opacity-50 rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+              >
+                <RefreshCw
+                  className={`w-3 h-3 text-[#0064D2] ${isReloadingData ? 'animate-spin' : ''}`}
+                  aria-hidden="true"
+                />
+                <span>{isReloadingData ? 'Memuat...' : 'Muat Ulang Data'}</span>
               </button>
             </div>
           </div>
