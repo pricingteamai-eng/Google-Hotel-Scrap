@@ -2,6 +2,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   addDaysToIsoDate,
+  addSelectedDate,
+  buildSelectedDateWindows,
   buildSyncTasks,
   buildWaveSyncTasks,
   buildWhatsAppUrl,
@@ -10,6 +12,7 @@ import {
   computeCityCounts,
   computeParitySummary,
   computeRandomJitterMs,
+  detectDatePreset,
   extractEntityIdFromInput,
   filterHotelsPortfolio,
   formatCompactIDR,
@@ -19,6 +22,7 @@ import {
   getHorizonWindows,
   getHotelEntityId,
   getJakartaDateString,
+  getPresetCheckIns,
   getTieredCacheTtlMs,
   isResultFresh,
   isSafeHttpUrl,
@@ -27,15 +31,21 @@ import {
   paginateList,
   parseBulkHotelsInput,
   prunePastResults,
+  pruneSelectedDatesForRollover,
+  removeSelectedDate,
+  resolveFocusedCheckIn,
   TIER_1_TTL_MS,
   TIER_2_TTL_MS,
   TIER_3_TTL_MS,
 } from './parity.ts';
+import * as XLSX from 'xlsx';
 import {
+  buildExcelTemplateWorkbookBuffer,
   exportHotelsToCsv,
   exportHotelsToJson,
   mergeImportedHotels,
   parseCsvHotels,
+  parseExcelHotelsFromBuffer,
   parseJsonHotels,
 } from './portfolioIo.ts';
 import {
@@ -696,4 +706,130 @@ test('saveResultsToStorage prunes past < wibToday and survives QuotaExceededErro
   const rawSaved = store.get('tiket_parity_results_v2') ?? '{}';
   assert.ok(!rawSaved.includes('2026-12-04'), 'Expired date < wibToday must be pruned');
 });
+
+test('dynamic date presets, custom calendar addition, chip removal, and focused freeze work accurately', () => {
+  const wibToday = '2026-12-08';
+
+  const h0Only = getPresetCheckIns('h0', wibToday);
+  assert.deepEqual(h0Only, ['2026-12-08']);
+  assert.equal(detectDatePreset(h0Only, wibToday), 'h0');
+
+  const keyDates = getPresetCheckIns('key_dates', wibToday);
+  assert.equal(keyDates.length, 6);
+  assert.deepEqual(keyDates, [
+    '2026-12-08',
+    '2026-12-09',
+    '2026-12-10',
+    '2026-12-15',
+    '2026-12-22',
+    '2027-01-07',
+  ]);
+  assert.equal(detectDatePreset(keyDates, wibToday), 'key_dates');
+
+  const all31 = getPresetCheckIns('all_31', wibToday);
+  assert.equal(all31.length, 31);
+  assert.equal(detectDatePreset(all31, wibToday), 'all_31');
+
+  // Adding past date < wibToday is ignored; adding future date sorts chronologically & switches to custom
+  let custom = addSelectedDate(h0Only, '2026-12-07', wibToday);
+  assert.deepEqual(custom, ['2026-12-08']);
+
+  custom = addSelectedDate(custom, '2026-12-25', wibToday);
+  custom = addSelectedDate(custom, '2026-12-20', wibToday);
+  assert.deepEqual(custom, ['2026-12-08', '2026-12-20', '2026-12-25']);
+  assert.equal(detectDatePreset(custom, wibToday), 'custom');
+
+  // Removing chip leaves at least 1 active date
+  custom = removeSelectedDate(custom, '2026-12-08');
+  assert.deepEqual(custom, ['2026-12-20', '2026-12-25']);
+  const windows = buildSelectedDateWindows(custom, wibToday);
+  assert.equal(windows.length, 2);
+  assert.equal(windows[0].label, 'H+12');
+  assert.equal(windows[1].label, 'H+17');
+
+  // Focus fallback when removed date was focused
+  assert.equal(resolveFocusedCheckIn('2026-12-08', windows), '2026-12-20');
+  assert.equal(resolveFocusedCheckIn('2026-12-25', windows), '2026-12-25');
+
+  // Cannot remove the last remaining date
+  const downToOne = removeSelectedDate(custom, '2026-12-25');
+  assert.deepEqual(downToOne, ['2026-12-20']);
+  assert.deepEqual(removeSelectedDate(downToOne, '2026-12-20'), ['2026-12-20']);
+
+  // Selective sync builds tasks strictly for targetHotels x selected active windows
+  const hotels: HotelPortfolioItem[] = [
+    { id: 'h1', name: 'Hotel Satu', city: 'Jakarta' },
+    { id: 'h2', name: 'Hotel Dua', city: 'Bandung' },
+  ];
+  const { tasks } = buildWaveSyncTasks({
+    hotels,
+    horizons: windows,
+    activeCheckIn: windows[0].checkIn,
+    activeCheckOut: windows[0].checkOut,
+    forceRefresh: true,
+  });
+  assert.equal(tasks.length, 4); // 2 hotels x 2 selected dates
+
+  // Midnight rollover prunes expired dates and falls back to Key Dates if all expired
+  assert.deepEqual(
+    pruneSelectedDatesForRollover(['2026-12-08', '2026-12-20'], '2026-12-09'),
+    ['2026-12-20']
+  );
+  assert.equal(
+    pruneSelectedDatesForRollover(['2026-12-08'], '2026-12-09').length,
+    6
+  );
+});
+
+test('Excel workbook template & flexible case-insensitive xlsx parser + skip-duplicate merge work accurately', () => {
+  const templateBytes = buildExcelTemplateWorkbookBuffer();
+  assert.ok(templateBytes.byteLength > 100);
+  const parsedTemplate = parseExcelHotelsFromBuffer(templateBytes);
+  assert.equal(parsedTemplate.length, 3);
+  assert.equal(parsedTemplate[0].name, 'R Hotel Rancamaya Golf & Resort');
+  assert.equal(parsedTemplate[0].city, 'Bogor');
+  assert.equal(parsedTemplate[0].whatsappNumber, '6281234567890');
+
+  // Build custom Excel workbook with mixed case-insensitive Indonesian/English headers & Google Hotels URL
+  const sheet = XLSX.utils.aoa_to_sheet([
+    ['nama hotel', 'KOTA', 'entity_id', 'whatsapp_number'],
+    [
+      'Hotel Mulia Senayan',
+      'Jakarta',
+      'https://www.google.com/travel/hotels/entity/ChImuliaToken99/prices?hl=id&gl=id',
+      '081199887766',
+    ],
+    ['R Hotel Rancamaya Golf & Resort', 'Bogor', 'ChInewShouldBeSkipped', '0899999999'],
+    ['The Gaia Hotel Bandung', 'Bandung', '', 628155566677],
+  ]);
+  const wb = XLSX.utils.book_new();
+  XLSX.utils.book_append_sheet(wb, sheet, 'Hotels');
+  const buf = XLSX.write(wb, { type: 'array', bookType: 'xlsx' }) as Uint8Array;
+
+  const parsedCustom = parseExcelHotelsFromBuffer(buf);
+  assert.equal(parsedCustom.length, 3);
+  assert.equal(parsedCustom[0].entityId, 'ChImuliaToken99');
+  assert.equal(parsedCustom[0].whatsappNumber, '081199887766');
+  assert.equal(parsedCustom[2].entityId, undefined);
+  assert.equal(parsedCustom[2].whatsappNumber, '628155566677');
+
+  // Skip-duplicate policy: existing R Hotel Rancamaya must be skipped, only 2 new hotels added
+  const existing: HotelPortfolioItem[] = [
+    {
+      id: 'existing-1',
+      name: 'R Hotel Rancamaya Golf & Resort',
+      city: 'Bogor',
+      whatsappNumber: '6281234567890',
+    },
+  ];
+  const merged = mergeImportedHotels(existing, parsedCustom);
+  assert.equal(merged.addedCount, 2);
+  assert.equal(merged.skippedCount, 1);
+  assert.equal(merged.updatedCount, 0);
+  assert.equal(merged.nextHotels.length, 3);
+  assert.equal(merged.nextHotels[0].entityId, undefined);
+  assert.equal(merged.nextHotels[0].whatsappNumber, '6281234567890');
+});
+
+
 

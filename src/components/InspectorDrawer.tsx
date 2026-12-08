@@ -39,6 +39,15 @@ import {
   type DisparityReportEntry,
 } from '../utils/report.ts';
 import {
+  createAllDisparitySelection,
+  filterSelectedDisparityEntries,
+  getDisparityEntryKey,
+  getQuickHorizonButtons,
+  reconcileSelectedDisparityKeys,
+  toggleHorizonOffsetSelection,
+  toggleSingleDisparityKey,
+} from '../utils/reportSelection.ts';
+import {
   buildScreenshotFilename,
   copyImageDataUrlToClipboard,
   downloadImageDataUrl,
@@ -89,6 +98,7 @@ export function InspectorDrawer({
   onUpdateWhatsapp,
 }: InspectorDrawerProps) {
   const [reportScope, setReportScope] = useState<ReportScope>('all_disparity');
+  const [selectedDisparityKeys, setSelectedDisparityKeys] = useState<Set<string>>(() => new Set());
   const [draftMessage, setDraftMessage] = useState('');
   const [copiedWa, setCopiedWa] = useState(false);
   const [emailFeedback, setEmailFeedback] = useState<string | null>(null);
@@ -98,6 +108,7 @@ export function InspectorDrawer({
   const [isDownloadingBatch, setIsDownloadingBatch] = useState(false);
 
   const lastHotelIdRef = useRef<string | null>(null);
+  const knownDisparityKeysRef = useRef<Set<string>>(new Set());
   const userChangedScopeRef = useRef(false);
   const isDraftEditedRef = useRef(false);
 
@@ -124,11 +135,73 @@ export function InspectorDrawer({
     });
   }, [disparityEntries, hotel, screenshotsByKey]);
 
-  const missingDisparityCount = useMemo(() => {
-    return enrichedDisparityEntries.filter((e) => !e.screenshot).length;
-  }, [enrichedDisparityEntries]);
+  const disparityKeysSignature = useMemo(
+    () => enrichedDisparityEntries.map(getDisparityEntryKey).join(','),
+    [enrichedDisparityEntries]
+  );
 
-  const capturedDisparityCount = enrichedDisparityEntries.length - missingDisparityCount;
+  // Synchronize scope + multi-select disparity checkboxes when opening/switching hotels or syncing new dates
+  useEffect(() => {
+    if (!hotel) {
+      lastHotelIdRef.current = null;
+      knownDisparityKeysRef.current = new Set();
+      userChangedScopeRef.current = false;
+      isDraftEditedRef.current = false;
+      setSelectedDisparityKeys(new Set());
+      return;
+    }
+
+    if (lastHotelIdRef.current !== hotel.id) {
+      lastHotelIdRef.current = hotel.id;
+      userChangedScopeRef.current = false;
+      isDraftEditedRef.current = false;
+      const initial = createAllDisparitySelection(enrichedDisparityEntries);
+      knownDisparityKeysRef.current = initial.known;
+      setSelectedDisparityKeys(initial.selected);
+      setReportScope(enrichedDisparityEntries.length > 0 ? 'all_disparity' : 'selected_date');
+      setCopiedWa(false);
+      setEmailFeedback(null);
+      setEmailCopyError(null);
+      setImageCopied(false);
+      setImageCopyError(null);
+      return;
+    }
+
+    setSelectedDisparityKeys((prev) => {
+      const reconciled = reconcileSelectedDisparityKeys(
+        prev,
+        knownDisparityKeysRef.current,
+        enrichedDisparityEntries
+      );
+      knownDisparityKeysRef.current = reconciled.known;
+      return reconciled.selected;
+    });
+
+    if (
+      !userChangedScopeRef.current &&
+      enrichedDisparityEntries.length > 0 &&
+      reportScope !== 'all_disparity'
+    ) {
+      setReportScope('all_disparity');
+    }
+  }, [hotel?.id, disparityKeysSignature]);
+
+  const selectedDisparityEntries = useMemo(
+    () => filterSelectedDisparityEntries(enrichedDisparityEntries, selectedDisparityKeys),
+    [enrichedDisparityEntries, selectedDisparityKeys]
+  );
+
+  const quickHorizonButtons = useMemo(
+    () => getQuickHorizonButtons(enrichedDisparityEntries, selectedDisparityKeys),
+    [enrichedDisparityEntries, selectedDisparityKeys]
+  );
+
+  const missingSelectedCount = useMemo(
+    () => selectedDisparityEntries.filter((e) => !e.screenshot).length,
+    [selectedDisparityEntries]
+  );
+
+  const selectedCapturedCount = selectedDisparityEntries.length - missingSelectedCount;
 
   const isBatchCapturing = useMemo(() => {
     if (!hotel) return false;
@@ -138,34 +211,16 @@ export function InspectorDrawer({
     );
   }, [capturingKeys, enrichedDisparityEntries, hotel]);
 
-  // Reset scope cleanly only when switching/opening hotel
-  useEffect(() => {
-    if (!hotel) {
-      lastHotelIdRef.current = null;
-      userChangedScopeRef.current = false;
-      isDraftEditedRef.current = false;
-      return;
-    }
-
-    if (lastHotelIdRef.current !== hotel.id) {
-      lastHotelIdRef.current = hotel.id;
-      userChangedScopeRef.current = false;
-      isDraftEditedRef.current = false;
-      setReportScope(disparityEntries.length > 0 ? 'all_disparity' : 'selected_date');
-      setCopiedWa(false);
-      setEmailFeedback(null);
-      setEmailCopyError(null);
-      setImageCopied(false);
-      setImageCopyError(null);
-    } else if (!userChangedScopeRef.current && disparityEntries.length > 0 && reportScope !== 'all_disparity') {
-      setReportScope('all_disparity');
-    }
-  }, [hotel?.id, disparityEntries.length, reportScope]);
-
-  const buildDraftForScope = (scope: ReportScope): string => {
+  const buildDraftForScope = (
+    scope: ReportScope,
+    customSelectedEntries = selectedDisparityEntries
+  ): string => {
     if (!hotel) return '';
     if (scope === 'all_disparity' && enrichedDisparityEntries.length > 0) {
-      return generateMultiDateWhatsAppReport(hotel.name, hotel.city, enrichedDisparityEntries);
+      if (customSelectedEntries.length === 0) {
+        return 'Belum ada tanggal disparity yang dipilih. Centang minimal 1 tanggal kalah di atas untuk membuat pesan laporan.';
+      }
+      return generateMultiDateWhatsAppReport(hotel.name, hotel.city, customSelectedEntries);
     }
     if (result) {
       return generateHotelReportMessage(result);
@@ -191,9 +246,9 @@ export function InspectorDrawer({
     return generateHotelReportMessage(placeholderResult);
   };
 
-  const disparitySignature = useMemo(
+  const selectedDisparitySignature = useMemo(
     () =>
-      enrichedDisparityEntries
+      selectedDisparityEntries
         .map(
           (e) =>
             `${e.result.checkIn}:${e.result.tiketPrice ?? 'x'}:${e.result.cheapestCompetitor?.price ?? 'x'}:${
@@ -201,12 +256,12 @@ export function InspectorDrawer({
             }`
         )
         .join('|'),
-    [enrichedDisparityEntries]
+    [selectedDisparityEntries]
   );
 
   useEffect(() => {
     if (!hotel || isDraftEditedRef.current) return;
-    setDraftMessage(buildDraftForScope(reportScope));
+    setDraftMessage(buildDraftForScope(reportScope, selectedDisparityEntries));
   }, [
     hotel?.id,
     reportScope,
@@ -215,7 +270,8 @@ export function InspectorDrawer({
     result?.fetchedAt,
     result?.status,
     result?.tiketPrice,
-    disparitySignature,
+    selectedDisparitySignature,
+    enrichedDisparityEntries.length,
   ]);
 
   useEffect(() => {
@@ -229,26 +285,62 @@ export function InspectorDrawer({
 
   if (!hotel) return null;
 
-  const activeReportEntries: DisparityReportEntry[] =
-    reportScope === 'all_disparity' && enrichedDisparityEntries.length > 0
-      ? enrichedDisparityEntries
-      : result
-      ? [{ result, screenshot }]
-      : [];
+  const isMultiDisparityMode =
+    reportScope === 'all_disparity' && enrichedDisparityEntries.length > 0;
 
-  const activeCapturedEntries = activeReportEntries.filter((e) => Boolean(e.screenshot?.imageDataUrl));
+  const activeReportEntries: DisparityReportEntry[] = isMultiDisparityMode
+    ? selectedDisparityEntries
+    : result
+    ? [{ result, screenshot }]
+    : [];
+
+  const activeReportCount = activeReportEntries.length;
+  const isReportActionDisabled = activeReportCount === 0;
+  const activeCapturedEntries = activeReportEntries.filter((e) =>
+    Boolean(e.screenshot?.imageDataUrl)
+  );
+
+  const applyNewSelection = (nextKeys: Set<string>) => {
+    isDraftEditedRef.current = false;
+    setSelectedDisparityKeys(nextKeys);
+    setCopiedWa(false);
+    setEmailFeedback(null);
+    setEmailCopyError(null);
+    if (!userChangedScopeRef.current && enrichedDisparityEntries.length > 0) {
+      setReportScope('all_disparity');
+    }
+  };
+
+  const handleToggleDateKey = (entryKey: string) => {
+    applyNewSelection(toggleSingleDisparityKey(selectedDisparityKeys, entryKey));
+  };
+
+  const handleSelectAllDates = () => {
+    applyNewSelection(new Set(enrichedDisparityEntries.map(getDisparityEntryKey)));
+  };
+
+  const handleResetSelectedDates = () => {
+    applyNewSelection(new Set());
+  };
+
+  const handleToggleQuickHorizon = (offset: number) => {
+    applyNewSelection(
+      toggleHorizonOffsetSelection(selectedDisparityKeys, enrichedDisparityEntries, offset)
+    );
+  };
 
   const handleSelectScope = (nextScope: ReportScope) => {
     userChangedScopeRef.current = true;
     isDraftEditedRef.current = false;
     setReportScope(nextScope);
-    setDraftMessage(buildDraftForScope(nextScope));
+    setDraftMessage(buildDraftForScope(nextScope, selectedDisparityEntries));
     setCopiedWa(false);
     setEmailFeedback(null);
     setEmailCopyError(null);
   };
 
   const handleCopyWa = async () => {
+    if (isReportActionDisabled) return;
     try {
       await navigator.clipboard.writeText(draftMessage);
       setCopiedWa(true);
@@ -265,15 +357,9 @@ export function InspectorDrawer({
   };
 
   const handleCopyRichEmail = async () => {
+    if (isReportActionDisabled) return;
     setEmailCopyError(null);
     setEmailFeedback(null);
-
-    if (activeReportEntries.length === 0) {
-      await handleCopyWa();
-      setEmailFeedback('Teks Laporan Tersalin');
-      window.setTimeout(() => setEmailFeedback(null), 2500);
-      return;
-    }
 
     const html = generateMultiDateEmailHtml(hotel.name, hotel.city, activeReportEntries);
     const plain = generateMultiDateEmailPlainText(hotel.name, hotel.city, activeReportEntries);
@@ -293,7 +379,7 @@ export function InspectorDrawer({
   };
 
   const handleDownloadAllPngs = async () => {
-    if (activeCapturedEntries.length === 0 || isDownloadingBatch) return;
+    if (isReportActionDisabled || activeCapturedEntries.length === 0 || isDownloadingBatch) return;
     setIsDownloadingBatch(true);
     try {
       for (const entry of activeCapturedEntries) {
@@ -311,7 +397,7 @@ export function InspectorDrawer({
 
   const handleResetDraft = () => {
     isDraftEditedRef.current = false;
-    setDraftMessage(buildDraftForScope(reportScope));
+    setDraftMessage(buildDraftForScope(reportScope, selectedDisparityEntries));
   };
 
   const handleCopyScreenshot = async () => {
@@ -477,27 +563,30 @@ export function InspectorDrawer({
             </div>
           )}
 
-          {/* Multi-Date Losing Summary across H0-H+30 */}
+          {/* Multi-Date Losing Summary across H0-H+30 with Multi-Select Checkboxes & Quick Horizon Toggles */}
           <div className="p-3.5 bg-slate-50 border border-slate-200 rounded-xl space-y-3">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div>
                 <h3 className="font-display text-sm font-bold text-slate-900">
-                  Ringkasan Tanggal Kalah (H0–H+30): {enrichedDisparityEntries.length} Tanggal
+                  Ringkasan Tanggal Kalah (Tanggal Aktif): {enrichedDisparityEntries.length} Tanggal
                 </h3>
-                <p className="text-xs text-slate-500">
-                  {enrichedDisparityEntries.length > 0
-                    ? `${capturedDisparityCount} dari ${enrichedDisparityEntries.length} tanggal sudah memiliki screenshot bukti.`
-                    : 'Belum ditemukan tanggal disparity pada rentang H0–H+30 yang sudah disinkronkan.'}
+                <p className="text-xs text-slate-500 tabular-nums">
+                  {enrichedDisparityEntries.length === 0
+                    ? 'Belum ditemukan tanggal disparity pada tanggal aktif yang sedang dipilih di tabel.'
+                    : selectedDisparityEntries.length === 0
+                    ? 'Belum ada tanggal dipilih. Centang tanggal di bawah atau klik tombol cepat.'
+                    : `${selectedDisparityEntries.length} dari ${enrichedDisparityEntries.length} tanggal dipilih · ${selectedCapturedCount} sudah memiliki screenshot.`}
                 </p>
               </div>
               {enrichedDisparityEntries.length > 0 && (
                 <button
                   type="button"
                   onClick={() => {
-                    void onCaptureMissingDisparityScreenshots(hotel, enrichedDisparityEntries);
+                    if (selectedDisparityEntries.length === 0 || isBatchCapturing) return;
+                    void onCaptureMissingDisparityScreenshots(hotel, selectedDisparityEntries);
                   }}
-                  disabled={isBatchCapturing}
-                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-white bg-[#0064D2] hover:bg-[#004BA0] disabled:opacity-50 rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                  disabled={isBatchCapturing || selectedDisparityEntries.length === 0}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-white bg-[#0064D2] hover:bg-[#004BA0] disabled:bg-slate-200 disabled:text-slate-400 disabled:cursor-not-allowed rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer tabular-nums"
                 >
                   {isBatchCapturing ? (
                     <>
@@ -508,9 +597,9 @@ export function InspectorDrawer({
                     <>
                       <Camera className="w-3.5 h-3.5" aria-hidden="true" />
                       <span>
-                        {missingDisparityCount > 0
-                          ? `Ambil Semua Screenshot Tanggal Kalah (${missingDisparityCount})`
-                          : 'Perbarui Semua Screenshot'}
+                        {selectedDisparityEntries.length > 0 && missingSelectedCount === 0
+                          ? `Perbarui Screenshot (${selectedDisparityEntries.length} Tanggal Terpilih)`
+                          : `Ambil Screenshot (${selectedDisparityEntries.length} Tanggal Terpilih)`}
                       </span>
                     </>
                   )}
@@ -519,76 +608,146 @@ export function InspectorDrawer({
             </div>
 
             {enrichedDisparityEntries.length > 0 && (
-              <div className="bg-white border border-slate-200 rounded-lg divide-y divide-slate-100 max-h-52 overflow-y-auto">
-                {enrichedDisparityEntries.map((entry) => {
-                  const key = makeResultKey(
-                    hotel.id,
-                    entry.result.checkIn,
-                    entry.result.checkOut
-                  );
-                  const isEntryCapturing = Boolean(capturingKeys[key]);
-                  const isCurrentDate =
-                    entry.result.checkIn === checkIn && entry.result.checkOut === checkOut;
-                  const entryUrl = isSafeHttpUrl(entry.result.googleHotelsUrl)
-                    ? entry.result.googleHotelsUrl
-                    : fallbackGoogleUrl;
+              <>
+                {/* Quick Select & Horizon Toggles */}
+                <div
+                  className="flex flex-wrap items-center gap-1.5"
+                  role="group"
+                  aria-label="Pemilihan cepat tanggal kalah"
+                >
+                  <button
+                    type="button"
+                    onClick={handleSelectAllDates}
+                    disabled={selectedDisparityEntries.length === enrichedDisparityEntries.length}
+                    className="h-7 px-2.5 text-[11px] font-semibold text-[#0064D2] bg-white border border-[#BFD9FF] hover:bg-[#EEF6FF] disabled:opacity-45 disabled:cursor-not-allowed rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                  >
+                    Pilih Semua
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleResetSelectedDates}
+                    disabled={selectedDisparityEntries.length === 0}
+                    className="h-7 px-2.5 text-[11px] font-semibold text-slate-700 bg-white border border-slate-300 hover:bg-slate-100 disabled:opacity-45 disabled:cursor-not-allowed rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                  >
+                    Reset
+                  </button>
 
-                  return (
-                    <div
-                      key={key}
-                      className={`px-3 py-2 flex items-center justify-between gap-2 text-xs ${
-                        isCurrentDate ? 'bg-[#EEF6FF]/60' : ''
+                  <span aria-hidden="true" className="h-4 w-px bg-slate-200 mx-0.5" />
+
+                  {quickHorizonButtons.map((btn) => (
+                    <button
+                      key={`quick-${btn.label}`}
+                      type="button"
+                      onClick={() => handleToggleQuickHorizon(btn.offset)}
+                      disabled={!btn.available}
+                      aria-pressed={btn.active}
+                      title={
+                        btn.available
+                          ? `Toggle tanggal kalah ${btn.label}`
+                          : `Tidak ada disparity pada ${btn.label}`
+                      }
+                      className={`h-7 px-2.5 text-[11px] font-semibold rounded-md border transition-colors whitespace-nowrap shrink-0 tabular-nums ${
+                        !btn.available
+                          ? 'bg-slate-100 text-slate-400 border-slate-200 opacity-60 cursor-not-allowed'
+                          : btn.active
+                          ? 'bg-[#0064D2] text-white border-[#0064D2] cursor-pointer'
+                          : 'bg-white text-slate-700 border-slate-300 hover:border-[#0064D2] hover:text-[#0064D2] cursor-pointer'
                       }`}
                     >
-                      <button
-                        type="button"
-                        onClick={() =>
-                          onSelectDisparityDate?.(entry.result.checkIn, entry.result.checkOut)
-                        }
-                        className="min-w-0 text-left flex-1 hover:text-[#0064D2] cursor-pointer"
-                      >
-                        <div className="font-semibold text-slate-900 truncate">
-                          {entry.horizonLabel ? `${entry.horizonLabel} · ` : ''}
-                          {formatDateIndonesian(entry.result.checkIn)}
-                        </div>
-                        <div className="text-[11px] text-slate-500 font-mono tabular-nums truncate">
-                          Tiket {formatIDR(entry.result.tiketPrice)} vs{' '}
-                          {entry.result.cheapestCompetitor?.otaName ?? 'OTA'}{' '}
-                          {formatIDR(entry.result.cheapestCompetitor?.price)} (
-                          {formatGapPercent(entry.result.gapPercent)})
-                        </div>
-                      </button>
+                      {btn.label}
+                    </button>
+                  ))}
+                </div>
 
-                      <div className="flex items-center gap-2 shrink-0">
-                        <span
-                          className={`text-[11px] font-semibold whitespace-nowrap ${
-                            isEntryCapturing
-                              ? 'text-[#0064D2]'
+                {/* Interactive Checkbox List */}
+                <div className="bg-white border border-slate-200 rounded-lg divide-y divide-slate-100 max-h-56 overflow-y-auto">
+                  {enrichedDisparityEntries.map((entry) => {
+                    const entryKey = getDisparityEntryKey(entry);
+                    const isChecked = selectedDisparityKeys.has(entryKey);
+                    const captureKey = makeResultKey(
+                      hotel.id,
+                      entry.result.checkIn,
+                      entry.result.checkOut
+                    );
+                    const isEntryCapturing = Boolean(capturingKeys[captureKey]);
+                    const isCurrentDate =
+                      entry.result.checkIn === checkIn && entry.result.checkOut === checkOut;
+                    const entryUrl = isSafeHttpUrl(entry.result.googleHotelsUrl)
+                      ? entry.result.googleHotelsUrl
+                      : fallbackGoogleUrl;
+
+                    return (
+                      <div
+                        key={captureKey}
+                        className={`px-3 py-2 flex items-center justify-between gap-2.5 text-xs transition-colors ${
+                          isCurrentDate
+                            ? 'bg-[#EEF6FF]/60'
+                            : isChecked
+                            ? 'bg-white'
+                            : 'bg-slate-50/50 opacity-70'
+                        }`}
+                      >
+                        <div className="flex items-center gap-2.5 min-w-0 flex-1">
+                          <input
+                            type="checkbox"
+                            checked={isChecked}
+                            onChange={() => handleToggleDateKey(entryKey)}
+                            aria-label={`Pilih tanggal ${
+                              entry.horizonLabel ? `${entry.horizonLabel} ` : ''
+                            }${formatDateIndonesian(entry.result.checkIn)}`}
+                            className="w-4 h-4 rounded border-slate-300 accent-[#0064D2] cursor-pointer shrink-0"
+                          />
+                          <button
+                            type="button"
+                            onClick={() =>
+                              onSelectDisparityDate?.(entry.result.checkIn, entry.result.checkOut)
+                            }
+                            className="min-w-0 text-left flex-1 hover:text-[#0064D2] cursor-pointer"
+                          >
+                            <div className="font-semibold text-slate-900 truncate">
+                              {entry.horizonLabel ? `${entry.horizonLabel} · ` : ''}
+                              {formatDateIndonesian(entry.result.checkIn)}
+                            </div>
+                            <div className="text-[11px] text-slate-500 font-mono tabular-nums truncate">
+                              Tiket {formatIDR(entry.result.tiketPrice)} vs{' '}
+                              {entry.result.cheapestCompetitor?.otaName ?? 'OTA'}{' '}
+                              {formatIDR(entry.result.cheapestCompetitor?.price)} (
+                              {formatGapPercent(entry.result.gapPercent)})
+                            </div>
+                          </button>
+                        </div>
+
+                        <div className="flex items-center gap-2 shrink-0">
+                          <span
+                            className={`text-[11px] font-semibold whitespace-nowrap ${
+                              isEntryCapturing
+                                ? 'text-[#0064D2]'
+                                : entry.screenshot
+                                ? 'text-emerald-700'
+                                : 'text-slate-400'
+                            }`}
+                          >
+                            {isEntryCapturing
+                              ? 'Memproses...'
                               : entry.screenshot
-                              ? 'text-emerald-700'
-                              : 'text-slate-400'
-                          }`}
-                        >
-                          {isEntryCapturing
-                            ? 'Memproses...'
-                            : entry.screenshot
-                            ? 'Screenshot Siap'
-                            : 'Belum'}
-                        </span>
-                        <a
-                          href={entryUrl}
-                          target="_blank"
-                          rel="noopener noreferrer"
-                          aria-label={`Bukti Google Hotels ${entry.result.checkIn}`}
-                          className="p-1 text-slate-400 hover:text-[#0064D2] rounded"
-                        >
-                          <ExternalLink className="w-3.5 h-3.5" aria-hidden="true" />
-                        </a>
+                              ? 'Screenshot Siap'
+                              : 'Belum'}
+                          </span>
+                          <a
+                            href={entryUrl}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            aria-label={`Bukti Google Hotels ${entry.result.checkIn}`}
+                            className="p-1 text-slate-400 hover:text-[#0064D2] rounded"
+                          >
+                            <ExternalLink className="w-3.5 h-3.5" aria-hidden="true" />
+                          </a>
+                        </div>
                       </div>
-                    </div>
-                  );
-                })}
-              </div>
+                    );
+                  })}
+                </div>
+              </>
             )}
           </div>
 
@@ -838,20 +997,20 @@ export function InspectorDrawer({
               <div
                 role="tablist"
                 aria-label="Cakupan laporan hotel"
-                className="inline-flex items-center gap-1 p-1 bg-slate-100 rounded-lg w-fit"
+                className="inline-flex flex-wrap items-center gap-1 p-1 bg-slate-100 rounded-lg w-fit"
               >
                 <button
                   type="button"
                   role="tab"
                   aria-selected={reportScope === 'all_disparity'}
                   onClick={() => handleSelectScope('all_disparity')}
-                  className={`px-3 py-1.5 text-xs font-semibold rounded-md transition-colors cursor-pointer whitespace-nowrap ${
+                  className={`px-3 py-1.5 text-xs font-semibold rounded-md transition-colors cursor-pointer whitespace-nowrap tabular-nums ${
                     reportScope === 'all_disparity'
                       ? 'bg-white text-[#0064D2] shadow-xs'
                       : 'text-slate-600 hover:text-slate-900'
                   }`}
                 >
-                  Semua Tanggal Kalah ({enrichedDisparityEntries.length})
+                  Tanggal Kalah Terpilih ({selectedDisparityEntries.length}/{enrichedDisparityEntries.length})
                 </button>
                 <button
                   type="button"
@@ -864,7 +1023,7 @@ export function InspectorDrawer({
                       : 'text-slate-600 hover:text-slate-900'
                   }`}
                 >
-                  Tanggal Terpilih ({formatDateIndonesian(checkIn)})
+                  Tanggal Aktif ({formatDateIndonesian(checkIn)})
                 </button>
               </div>
             )}
@@ -908,67 +1067,80 @@ export function InspectorDrawer({
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 pt-1">
               <button
                 type="button"
+                disabled={isReportActionDisabled}
                 onClick={() => {
                   void handleCopyRichEmail();
                 }}
-                className="h-10 inline-flex items-center justify-center gap-2 px-3.5 text-xs sm:text-sm font-semibold text-white bg-[#0064D2] hover:bg-[#004BA0] rounded-lg transition-colors cursor-pointer whitespace-nowrap"
+                className="h-10 inline-flex items-center justify-center gap-1.5 px-3 text-xs font-semibold text-white bg-[#0064D2] hover:bg-[#004BA0] disabled:bg-slate-200 disabled:text-slate-400 disabled:cursor-not-allowed rounded-lg transition-colors cursor-pointer whitespace-nowrap tabular-nums"
               >
                 {emailFeedback ? (
                   <>
-                    <Check className="w-4 h-4" aria-hidden="true" />
+                    <Check className="w-4 h-4 shrink-0" aria-hidden="true" />
                     <span>{emailFeedback}</span>
                   </>
                 ) : (
                   <>
-                    <Mail className="w-4 h-4" aria-hidden="true" />
-                    <span>Copy Email (Tabel + Gambar)</span>
+                    <Mail className="w-4 h-4 shrink-0" aria-hidden="true" />
+                    <span>Copy Email (Tabel + Gambar · {activeReportCount})</span>
                   </>
                 )}
               </button>
 
               <button
                 type="button"
+                disabled={isReportActionDisabled}
                 onClick={() => {
                   void handleCopyWa();
                 }}
-                className="h-10 inline-flex items-center justify-center gap-2 px-3.5 text-xs sm:text-sm font-semibold text-slate-800 bg-white border border-slate-300 rounded-lg hover:bg-slate-50 transition-colors cursor-pointer whitespace-nowrap"
+                className="h-10 inline-flex items-center justify-center gap-1.5 px-3 text-xs font-semibold text-slate-800 bg-white border border-slate-300 rounded-lg hover:bg-slate-50 disabled:bg-slate-100 disabled:text-slate-400 disabled:border-slate-200 disabled:cursor-not-allowed transition-colors cursor-pointer whitespace-nowrap tabular-nums"
               >
                 {copiedWa ? (
                   <>
-                    <Check className="w-4 h-4 text-emerald-600" aria-hidden="true" />
+                    <Check className="w-4 h-4 text-emerald-600 shrink-0" aria-hidden="true" />
                     <span className="text-emerald-700">Pesan WA Tersalin</span>
                   </>
                 ) : (
                   <>
-                    <Copy className="w-4 h-4 text-slate-500" aria-hidden="true" />
-                    <span>Copy Pesan WA</span>
+                    <Copy className="w-4 h-4 text-slate-500 shrink-0" aria-hidden="true" />
+                    <span>Copy Pesan WA ({activeReportCount})</span>
                   </>
                 )}
               </button>
 
-              <a
-                href={whatsappHref}
-                target="_blank"
-                rel="noopener noreferrer"
-                className="h-10 inline-flex items-center justify-center gap-2 px-3.5 text-xs sm:text-sm font-semibold text-white bg-[#16A34A] hover:bg-[#15803D] rounded-lg transition-colors whitespace-nowrap"
-              >
-                <MessageCircle className="w-4 h-4" aria-hidden="true" />
-                <span>Kirim via WhatsApp</span>
-              </a>
+              {isReportActionDisabled ? (
+                <button
+                  type="button"
+                  disabled
+                  className="h-10 inline-flex items-center justify-center gap-1.5 px-3 text-xs font-semibold bg-slate-200 text-slate-400 cursor-not-allowed rounded-lg whitespace-nowrap tabular-nums"
+                >
+                  <MessageCircle className="w-4 h-4 shrink-0" aria-hidden="true" />
+                  <span>Kirim via WhatsApp (0)</span>
+                </button>
+              ) : (
+                <a
+                  href={whatsappHref}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="h-10 inline-flex items-center justify-center gap-1.5 px-3 text-xs font-semibold text-white bg-[#16A34A] hover:bg-[#15803D] rounded-lg transition-colors whitespace-nowrap tabular-nums"
+                >
+                  <MessageCircle className="w-4 h-4 shrink-0" aria-hidden="true" />
+                  <span>Kirim via WhatsApp ({activeReportCount})</span>
+                </a>
+              )}
 
               <button
                 type="button"
                 onClick={() => {
                   void handleDownloadAllPngs();
                 }}
-                disabled={activeCapturedEntries.length === 0 || isDownloadingBatch}
-                className="h-10 inline-flex items-center justify-center gap-2 px-3.5 text-xs sm:text-sm font-semibold text-white bg-slate-900 hover:bg-slate-800 disabled:bg-slate-200 disabled:text-slate-400 disabled:cursor-not-allowed rounded-lg transition-colors cursor-pointer whitespace-nowrap"
+                disabled={isReportActionDisabled || activeCapturedEntries.length === 0 || isDownloadingBatch}
+                className="h-10 inline-flex items-center justify-center gap-1.5 px-3 text-xs font-semibold text-white bg-slate-900 hover:bg-slate-800 disabled:bg-slate-200 disabled:text-slate-400 disabled:cursor-not-allowed rounded-lg transition-colors cursor-pointer whitespace-nowrap tabular-nums"
               >
-                <Download className="w-4 h-4" aria-hidden="true" />
+                <Download className="w-4 h-4 shrink-0" aria-hidden="true" />
                 <span>
                   {isDownloadingBatch
                     ? 'Mengunduh...'
-                    : `Unduh Semua PNG (${activeCapturedEntries.length})`}
+                    : `Unduh PNG (${activeCapturedEntries.length})`}
                 </span>
               </button>
             </div>

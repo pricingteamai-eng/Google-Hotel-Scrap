@@ -1,8 +1,22 @@
 export type ParityStatus = 'WIN' | 'PARITY' | 'DISPARITY' | 'SOLD_OUT';
 
-export type SyncScope = 'page' | 'city' | 'all';
+export type SyncScope = 'page' | 'city' | 'filtered';
+
+export type DatePresetKey = 'h0' | 'key_dates' | 'all_31' | 'custom';
 
 export type SyncEngineStatus = 'idle' | 'running' | 'paused' | 'cooldown';
+
+export type EntityResolveStatus = 'idle' | 'running' | 'paused' | 'cooldown';
+
+export interface EntityResolveProgress {
+  completed: number;
+  total: number;
+  resolvedCount: number;
+  failedCount: number;
+  currentHotelName?: string;
+  etaSeconds: number | null;
+  cooldownSecondsRemaining: number | null;
+}
 
 export type PageSizeOption = 15 | 25 | 50;
 

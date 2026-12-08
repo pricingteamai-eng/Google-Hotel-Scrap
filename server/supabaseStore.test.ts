@@ -34,25 +34,27 @@ test('ParityDatabaseStore supports 105+ hotel bulk import deduplication, entityI
   assert.equal(firstImport.addedCount, 105);
   assert.equal(firstImport.hotels.length, 108);
 
-  // Re-importing same entityIds and same name+city should deduplicate without adding duplicates
+  // Re-importing same entityIds and same name+city should skip duplicates and only insert new hotels
   const dupImport = await store.importHotels([
     { name: 'Hotel Nusantara 1', city: 'Bali', entityId: 'ChIentityNum_1' },
     { name: 'Hotel Nusantara 101', city: 'Bali', entityId: 'ChIresolvedNew_101' },
+    { name: 'Hotel Nusantara Baru', city: 'Bandung', entityId: 'ChIbaru_106' },
   ]);
-  assert.equal(dupImport.addedCount, 0);
-  assert.equal(dupImport.updatedCount, 1);
-  assert.equal(dupImport.skippedCount, 1);
+  assert.equal(dupImport.addedCount, 1);
+  assert.equal(dupImport.updatedCount, 0);
+  assert.equal(dupImport.skippedCount, 2);
 
   const target101 = dupImport.hotels.find((h) => h.name === 'Hotel Nusantara 101');
   assert.ok(target101);
-  assert.equal(target101.entityId, 'ChIresolvedNew_101');
+  assert.equal(target101.entityId, undefined);
 
   await store.persistResolvedEntityId(target101.id, 'ChIresolvedLater_101');
   const waUpdated = await store.updateHotelFields(target101.id, { whatsappNumber: '08123456789' });
   assert.equal(waUpdated.hotel?.entityId, 'ChIresolvedLater_101');
   assert.equal(waUpdated.hotel?.whatsappNumber, '08123456789');
+  assert.equal(waUpdated.cacheCleared, false);
 
-  // Save cache for target101 and verify deleteHotel cascades both hotel & cache
+  // Save cache for target101
   const result: HotelParityResult = {
     hotelId: target101.id,
     hotelName: target101.name,
@@ -73,6 +75,28 @@ test('ParityDatabaseStore supports 105+ hotel bulk import deduplication, entityI
   await store.saveParityCacheResult(result);
   assert.ok(await store.getFreshCachedParity(target101.id, '2026-12-05', '2026-12-06', '2026-12-05'));
 
+  // Updating name/whatsapp WITHOUT changing entityId preserves cache
+  const metaOnlyUpdate = await store.updateHotelFields(target101.id, {
+    name: 'Hotel Nusantara 101 Updated',
+    whatsappNumber: '628111222333',
+  });
+  assert.equal(metaOnlyUpdate.cacheCleared, false);
+  assert.ok(await store.getFreshCachedParity(target101.id, '2026-12-05', '2026-12-06', '2026-12-05'));
+
+  // Changing entityId (even via Google Hotels URL) automatically deletes stale cache for that hotel
+  const entityChangedUpdate = await store.updateHotelFields(target101.id, {
+    entityId: 'https://www.google.com/travel/hotels/entity/ChIupdatedEntity999/prices?hl=id',
+  });
+  assert.equal(entityChangedUpdate.hotel?.entityId, 'ChIupdatedEntity999');
+  assert.equal(entityChangedUpdate.cacheCleared, true);
+  assert.equal(entityChangedUpdate.cacheClearedCount, 1);
+  assert.equal(
+    await store.getFreshCachedParity(target101.id, '2026-12-05', '2026-12-06', '2026-12-05'),
+    null
+  );
+
+  // Re-save cache and verify deleteHotel cascades both hotel & cache
+  await store.saveParityCacheResult(result);
   const deleted = await store.deleteHotel(target101.id);
   assert.equal(deleted.deleted, true);
   assert.equal(

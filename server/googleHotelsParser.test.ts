@@ -5,7 +5,19 @@ import {
   parseAfInitDataCallbackHtml,
   parseBatchExecuteResponse,
 } from './googleHotelsParser.ts';
-import { ConcurrencyLimiter, TtlCache } from './googleHotelsLive.ts';
+import {
+  BROWSER_HEADERS,
+  buildGoogleHotelsEvidenceUrl,
+  buildIndonesiaResolveQuery,
+  buildIndonesiaResolveSearchUrl,
+  ConcurrencyLimiter,
+  FALLBACK_BROWSER_HEADERS,
+  TtlCache,
+} from './googleHotelsLive.ts';
+import {
+  buildIndonesiaBrowserContextOptions,
+  ensureIndonesiaGoogleHotelsUrl,
+} from './googleHotelsScreenshot.ts';
 
 test('extractPropertyToken extracts Google Travel Ch... entity token from URL or HTML', () => {
   const fromUrl = extractPropertyToken(
@@ -160,3 +172,51 @@ test('TtlCache expires entries after TTL elapses and honors custom tiered TTL', 
   assert.equal(cache.get('k1'), null);
   assert.equal(cache.get('k2'), 'v2');
 });
+
+test('Indonesian local signals lock hl=id, gl=id, curr=IDR, Accept-Language, Indonesia query, and Jakarta geolocation', () => {
+  assert.equal(
+    BROWSER_HEADERS['Accept-Language'],
+    'id-ID,id;q=0.9,en-US;q=0.8,en;q=0.7'
+  );
+  assert.equal(
+    FALLBACK_BROWSER_HEADERS['Accept-Language'],
+    'id-ID,id;q=0.9,en-US;q=0.8,en;q=0.7'
+  );
+
+  assert.equal(
+    buildIndonesiaResolveQuery('Grand Aston', 'Yogyakarta'),
+    'Grand Aston Yogyakarta Indonesia'
+  );
+  assert.equal(
+    buildIndonesiaResolveQuery('Hotel Mulia', 'Jakarta, Indonesia'),
+    'Hotel Mulia Jakarta, Indonesia'
+  );
+
+  const searchUrl = new URL(buildIndonesiaResolveSearchUrl('Bigland Hotel', 'Bogor'));
+  assert.equal(searchUrl.searchParams.get('hl'), 'id');
+  assert.equal(searchUrl.searchParams.get('gl'), 'id');
+  assert.equal(searchUrl.searchParams.get('curr'), 'IDR');
+  assert.ok(searchUrl.searchParams.get('q')?.includes('Indonesia'));
+
+  const entityUrl = new URL(
+    buildGoogleHotelsEvidenceUrl('Bigland Hotel', 'Bogor', '2026-12-20', '2026-12-21', 'ChIabc123456')
+  );
+  assert.equal(entityUrl.searchParams.get('hl'), 'id');
+  assert.equal(entityUrl.searchParams.get('gl'), 'id');
+  assert.equal(entityUrl.searchParams.get('curr'), 'IDR');
+
+  const ctx = buildIndonesiaBrowserContextOptions();
+  assert.equal(ctx.locale, 'id-ID');
+  assert.equal(ctx.timezoneId, 'Asia/Jakarta');
+  assert.deepEqual(ctx.geolocation, { latitude: -6.2088, longitude: 106.8456 });
+  assert.deepEqual(ctx.permissions, ['geolocation']);
+  assert.equal(ctx.extraHTTPHeaders['Accept-Language'], 'id-ID,id;q=0.9');
+
+  const enforced = new URL(
+    ensureIndonesiaGoogleHotelsUrl('https://www.google.com/travel/hotels/entity/ChIabc123/prices?hl=en&curr=USD')
+  );
+  assert.equal(enforced.searchParams.get('hl'), 'id');
+  assert.equal(enforced.searchParams.get('gl'), 'id');
+  assert.equal(enforced.searchParams.get('curr'), 'IDR');
+});
+

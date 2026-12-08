@@ -512,6 +512,42 @@ export class ParityDatabaseStore {
     };
   }
 
+  async clearHotelParityCache(hotelId: string): Promise<number> {
+    const cleanId = hotelId.trim();
+    if (!cleanId) return 0;
+
+    let memoryDeleted = 0;
+    for (const [key, res] of Object.entries(this.memoryCacheByKey)) {
+      if (res.hotelId === cleanId) {
+        delete this.memoryCacheByKey[key];
+        memoryDeleted++;
+      }
+    }
+
+    if (!this.client) {
+      return memoryDeleted;
+    }
+
+    try {
+      const { data, error } = await this.client
+        .from('parity_cache')
+        .delete()
+        .eq('hotel_id', cleanId)
+        .select('cache_key');
+
+      if (error) {
+        this.handleSupabaseError(error, 'menghapus cache parity hotel saat Entity ID diubah');
+        return memoryDeleted;
+      }
+
+      this.clearSupabaseError();
+      return Array.isArray(data) ? data.length : memoryDeleted;
+    } catch (err) {
+      this.handleSupabaseError(err, 'menghapus cache parity hotel saat Entity ID diubah');
+      return memoryDeleted;
+    }
+  }
+
   async updateHotelFields(
     hotelId: string,
     patch: {
@@ -520,10 +556,46 @@ export class ParityDatabaseStore {
       entityId?: string | null;
       whatsappNumber?: string | null;
     }
-  ): Promise<{ hotel: HotelPortfolioItem | null; storageStatus: StorageStatus }> {
+  ): Promise<{
+    hotel: HotelPortfolioItem | null;
+    cacheCleared: boolean;
+    cacheClearedCount: number;
+    storageStatus: StorageStatus;
+  }> {
     const cleanId = hotelId.trim();
     if (!cleanId) {
-      return { hotel: null, storageStatus: this.getStorageStatus() };
+      return {
+        hotel: null,
+        cacheCleared: false,
+        cacheClearedCount: 0,
+        storageStatus: this.getStorageStatus(),
+      };
+    }
+
+    const existingMem = this.memoryHotels.find((h) => h.id === cleanId) ?? null;
+    let prevEntityId: string | null = existingMem ? getHotelEntityId(existingMem) ?? null : null;
+
+    if (this.client) {
+      const { data: existingDb, error: lookupErr } = await this.client
+        .from('hotels')
+        .select('id, entity_id')
+        .eq('id', cleanId)
+        .maybeSingle();
+
+      if (lookupErr) {
+        this.handleSupabaseError(lookupErr, 'memeriksa Entity ID sebelumnya');
+      } else if (existingDb) {
+        prevEntityId =
+          extractEntityIdFromInput((existingDb as { entity_id?: string | null }).entity_id ?? '') ??
+          null;
+      } else if (!existingMem) {
+        return {
+          hotel: null,
+          cacheCleared: false,
+          cacheClearedCount: 0,
+          storageStatus: this.getStorageStatus(),
+        };
+      }
     }
 
     const updatePayload: Partial<SupabaseHotelRow> = {
@@ -537,7 +609,9 @@ export class ParityDatabaseStore {
       updatePayload.city = patch.city.trim().slice(0, 100);
     }
     if (patch.entityId !== undefined) {
-      updatePayload.entity_id = patch.entityId ? extractEntityIdFromInput(patch.entityId) ?? null : null;
+      updatePayload.entity_id = patch.entityId
+        ? extractEntityIdFromInput(patch.entityId) ?? null
+        : null;
     }
     if (patch.whatsappNumber !== undefined) {
       updatePayload.whatsapp_number = patch.whatsappNumber?.trim() || null;
@@ -583,13 +657,36 @@ export class ParityDatabaseStore {
       }
     }
 
-    return { hotel: updatedHotel, storageStatus: this.getStorageStatus() };
+    const nextEntityId =
+      patch.entityId !== undefined
+        ? updatePayload.entity_id ?? null
+        : updatedHotel
+        ? getHotelEntityId(updatedHotel) ?? null
+        : prevEntityId;
+
+    let cacheCleared = false;
+    let cacheClearedCount = 0;
+    if (updatedHotel && patch.entityId !== undefined && prevEntityId !== nextEntityId) {
+      cacheCleared = true;
+      cacheClearedCount = await this.clearHotelParityCache(cleanId);
+    }
+
+    return {
+      hotel: updatedHotel,
+      cacheCleared,
+      cacheClearedCount,
+      storageStatus: this.getStorageStatus(),
+    };
   }
 
-  async persistResolvedEntityId(hotelId: string, entityId: string): Promise<void> {
+  async persistResolvedEntityId(
+    hotelId: string,
+    entityId: string
+  ): Promise<{ hotel: HotelPortfolioItem | null; storageStatus: StorageStatus } | void> {
     const cleanEntity = extractEntityIdFromInput(entityId);
     if (!hotelId.trim() || !cleanEntity) return;
-    await this.updateHotelFields(hotelId, { entityId: cleanEntity });
+    const res = await this.updateHotelFields(hotelId, { entityId: cleanEntity });
+    return { hotel: res.hotel, storageStatus: res.storageStatus };
   }
 
   async deleteHotel(hotelId: string): Promise<{ deleted: boolean; storageStatus: StorageStatus }> {

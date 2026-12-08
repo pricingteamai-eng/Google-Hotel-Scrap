@@ -4,7 +4,7 @@ import {
   type DisparitySlotItem,
 } from './components/DisparityScreenshotsModal.tsx';
 import { InspectorDrawer } from './components/InspectorDrawer.tsx';
-import { ManageHotelsModal } from './components/ManageHotelsModal.tsx';
+import { ManageHotelsModal, type EditHotelPayload } from './components/ManageHotelsModal.tsx';
 import { ParityMatrixTable, type ParityFilter } from './components/ParityMatrixTable.tsx';
 import { SummaryStrip } from './components/SummaryStrip.tsx';
 import { SupabaseStatusBanner } from './components/SupabaseStatusBanner.tsx';
@@ -15,6 +15,9 @@ import {
 } from './components/WorkspaceToolbar.tsx';
 import type {
   DashboardSnapshotResponse,
+  DatePresetKey,
+  EntityResolveProgress,
+  EntityResolveStatus,
   HotelParityResult,
   HotelPortfolioItem,
   HotelScreenshotResult,
@@ -25,29 +28,37 @@ import type {
 } from './types/parity.ts';
 import {
   addDaysToIsoDate,
+  addSelectedDate,
+  buildSelectedDateWindows,
   buildWaveSyncTasks,
   compute429BackoffMs,
   computeCityCounts,
   computeParitySummary,
   computeRandomJitterMs,
+  detectDatePreset,
   filterHotelsPortfolio,
-  getHorizonWindows,
   getHotelEntityId,
   getJakartaDateString,
+  getPresetCheckIns,
   isValidIsoDate,
   makeResultKey,
   paginateList,
   prunePastResults,
+  pruneSelectedDatesForRollover,
   reconcileParityResult,
+  removeSelectedDate,
   type HorizonWindow,
   type SyncTask,
 } from './utils/parity.ts';
 import {
   buildCsvTemplateSample,
+  buildExcelTemplateWorkbookBuffer,
+  downloadBinaryFile,
   downloadTextFile,
   exportHotelsToCsv,
   exportHotelsToJson,
   parseCsvHotels,
+  parseExcelHotelsFromBuffer,
   parseJsonHotels,
 } from './utils/portfolioIo.ts';
 import type { DisparityReportEntry } from './utils/report.ts';
@@ -55,22 +66,51 @@ import type { DisparityReportEntry } from './utils/report.ts';
 const MAX_CLIENT_CONCURRENCY = 2;
 const MAX_429_QUEUE_RETRIES = 3;
 const TAB_SYNC_THROTTLE_MS = 10000;
+const FAILED_ENTITY_IDS_STORAGE_KEY = 'tiket_parity_failed_entity_ids_v1';
+
+function loadFailedEntityIds(): Set<string> {
+  try {
+    const raw = window.localStorage.getItem(FAILED_ENTITY_IDS_STORAGE_KEY);
+    if (!raw) return new Set();
+    const parsed = JSON.parse(raw) as unknown;
+    return Array.isArray(parsed)
+      ? new Set(parsed.filter((item): item is string => typeof item === 'string' && Boolean(item)))
+      : new Set();
+  } catch {
+    return new Set();
+  }
+}
 
 export default function App() {
   const [wibToday, setWibToday] = useState<string>(() => getJakartaDateString());
-  const horizons = useMemo(() => getHorizonWindows(wibToday), [wibToday]);
+  const [selectedCheckIns, setSelectedCheckIns] = useState<string[]>(() =>
+    getPresetCheckIns('key_dates', getJakartaDateString())
+  );
+  const activeWindows = useMemo(
+    () => buildSelectedDateWindows(selectedCheckIns, wibToday),
+    [selectedCheckIns, wibToday]
+  );
+  const activePreset = useMemo(
+    () => detectDatePreset(selectedCheckIns, wibToday),
+    [selectedCheckIns, wibToday]
+  );
+
+  const [focusedCheckIn, setFocusedCheckIn] = useState<string>(() => getJakartaDateString());
+  const focusedWindow = useMemo(
+    () => activeWindows.find((w) => w.checkIn === focusedCheckIn) ?? activeWindows[0],
+    [activeWindows, focusedCheckIn]
+  );
+  const checkIn = focusedWindow.checkIn;
+  const checkOut = focusedWindow.checkOut;
 
   const [hotels, setHotels] = useState<HotelPortfolioItem[]>([]);
   const [resultsByKey, setResultsByKey] = useState<Record<string, HotelParityResult>>({});
   const [storageStatus, setStorageStatus] = useState<StorageStatus | null>(null);
   const [isLoadingDatabase, setIsLoadingDatabase] = useState<boolean>(true);
-  const [checkIn, setCheckIn] = useState<string>(() => getJakartaDateString());
-  const [checkOut, setCheckOut] = useState<string>(() =>
-    addDaysToIsoDate(getJakartaDateString(), 1)
-  );
 
-  // Sync Engine State (1-Klik Wave Sync)
+  // Sync Engine State (100% Manual Selective Sync Live)
   const [syncScope, setSyncScope] = useState<SyncScope>('page');
+  const [forceRefreshSync, setForceRefreshSync] = useState<boolean>(false);
   const [syncStatus, setSyncStatus] = useState<SyncEngineStatus>('idle');
   const [syncProgress, setSyncProgress] = useState<WaveSyncProgress | null>(null);
   const [syncingKeys, setSyncingKeys] = useState<Record<string, boolean>>({});
@@ -96,23 +136,47 @@ export default function App() {
   const [capturingScreenshotKeys, setCapturingScreenshotKeys] = useState<Record<string, boolean>>({});
   const [screenshotErrorByKey, setScreenshotErrorByKey] = useState<Record<string, string>>({});
 
-  const dateError = useMemo(() => {
-    if (!isValidIsoDate(checkIn) || !isValidIsoDate(checkOut)) {
-      return 'Format tanggal tidak valid.';
+  // Manual Batch Auto-Resolve Entity ID State (Opsi A)
+  const [failedEntityHotelIds, setFailedEntityHotelIds] = useState<Set<string>>(() =>
+    loadFailedEntityIds()
+  );
+  const [entityResolveStatus, setEntityResolveStatus] = useState<EntityResolveStatus>('idle');
+  const [entityResolveProgress, setEntityResolveProgress] =
+    useState<EntityResolveProgress | null>(null);
+
+  useEffect(() => {
+    try {
+      window.localStorage.setItem(
+        FAILED_ENTITY_IDS_STORAGE_KEY,
+        JSON.stringify(Array.from(failedEntityHotelIds))
+      );
+    } catch {
+      // Ignore storage write quota failures
     }
-    if (checkOut <= checkIn) {
-      return 'Tanggal Check-out harus minimal 1 hari setelah Check-in.';
-    }
-    return null;
-  }, [checkIn, checkOut]);
+  }, [failedEntityHotelIds]);
 
   const resolvedEntityIdsRef = useRef<Record<string, string>>({});
   useEffect(() => {
+    const nextIds: Record<string, string> = {};
+    const unlockedWithId: string[] = [];
     for (const h of hotels) {
       const entityId = getHotelEntityId(h);
       if (entityId) {
-        resolvedEntityIdsRef.current[h.id] = entityId;
+        nextIds[h.id] = entityId;
+        unlockedWithId.push(h.id);
       }
+    }
+    resolvedEntityIdsRef.current = nextIds;
+
+    if (unlockedWithId.length > 0) {
+      setFailedEntityHotelIds((prev) => {
+        let changed = false;
+        const copy = new Set(prev);
+        for (const id of unlockedWithId) {
+          if (copy.delete(id)) changed = true;
+        }
+        return changed ? copy : prev;
+      });
     }
   }, [hotels]);
 
@@ -567,7 +631,7 @@ export default function App() {
         set.add(hotel.id);
         continue;
       }
-      for (const h of horizons) {
+      for (const h of activeWindows) {
         const res = resultsByKey[makeResultKey(hotel.id, h.checkIn, h.checkOut)];
         if (res?.status === 'DISPARITY') {
           set.add(hotel.id);
@@ -576,7 +640,7 @@ export default function App() {
       }
     }
     return set;
-  }, [horizons, hotels, resultsByHotelId, resultsByKey]);
+  }, [activeWindows, hotels, resultsByHotelId, resultsByKey]);
 
   const cityCounts = useMemo(() => computeCityCounts(hotels), [hotels]);
 
@@ -619,61 +683,77 @@ export default function App() {
     }
   }, [pagination.currentPage, currentPage]);
 
+  const syncTargetHotels = useMemo(() => {
+    if (syncScope === 'page') return pagination.pageItems;
+    if (syncScope === 'city') return cityHotels;
+    return filteredHotels;
+  }, [cityHotels, filteredHotels, pagination.pageItems, syncScope]);
+
+  const syncPlanPreview = useMemo(
+    () =>
+      buildWaveSyncTasks({
+        hotels: syncTargetHotels,
+        horizons: activeWindows,
+        activeCheckIn: checkIn,
+        activeCheckOut: checkOut,
+        resultsByKey,
+        forceRefresh: forceRefreshSync,
+      }),
+    [activeWindows, checkIn, checkOut, forceRefreshSync, resultsByKey, syncTargetHotels]
+  );
+
+  const estimatedTotalSlots = syncTargetHotels.length * activeWindows.length;
+  const estimatedPendingSlots = syncPlanPreview.tasks.length;
+  const estimatedSkippedFresh = syncPlanPreview.skippedFreshCount;
+
   const handleStartWaveSync = useCallback(() => {
-    if (syncStatusRef.current !== 'idle' || hotels.length === 0 || dateError) return;
-    const targetHotels =
-      syncScope === 'page'
-        ? pagination.pageItems
-        : syncScope === 'city'
-        ? cityHotels
-        : hotels;
-    if (targetHotels.length === 0) return;
-
-    const { tasks, skippedFreshCount } = buildWaveSyncTasks({
-      hotels: targetHotels,
-      horizons,
-      activeCheckIn: checkIn,
-      activeCheckOut: checkOut,
-      resultsByKey,
-      forceRefresh: false,
-    });
-
-    void runWaveSyncQueue(tasks, skippedFreshCount, false);
+    if (syncStatusRef.current !== 'idle' || syncTargetHotels.length === 0 || activeWindows.length === 0) {
+      return;
+    }
+    void runWaveSyncQueue(
+      syncPlanPreview.tasks,
+      syncPlanPreview.skippedFreshCount,
+      forceRefreshSync
+    );
   }, [
-    checkIn,
-    checkOut,
-    cityHotels,
-    dateError,
-    horizons,
-    hotels,
-    pagination.pageItems,
-    resultsByKey,
+    activeWindows.length,
+    forceRefreshSync,
     runWaveSyncQueue,
-    syncScope,
+    syncPlanPreview.skippedFreshCount,
+    syncPlanPreview.tasks,
+    syncTargetHotels.length,
   ]);
 
   const handleSyncSingleHotelAllHorizons = useCallback(
     async (hotel: HotelPortfolioItem) => {
-      if (dateError || syncStatusRef.current !== 'idle') return;
+      if (syncStatusRef.current !== 'idle' || activeWindows.length === 0) return;
       const { tasks, skippedFreshCount } = buildWaveSyncTasks({
         hotels: [hotel],
-        horizons,
+        horizons: activeWindows,
         activeCheckIn: checkIn,
         activeCheckOut: checkOut,
         resultsByKey,
-        forceRefresh: false,
+        forceRefresh: forceRefreshSync,
       });
       if (tasks.length === 0) {
-        // Force refresh H0 if everything was cached
+        // Explicit row Sync click when all active dates already have fresh cache refreshes focused date
         await syncHotelForDates(hotel, checkIn, checkOut, true);
         return;
       }
-      await runWaveSyncQueue(tasks, skippedFreshCount, false);
+      await runWaveSyncQueue(tasks, skippedFreshCount, forceRefreshSync);
     },
-    [checkIn, checkOut, dateError, horizons, resultsByKey, runWaveSyncQueue, syncHotelForDates]
+    [
+      activeWindows,
+      checkIn,
+      checkOut,
+      forceRefreshSync,
+      resultsByKey,
+      runWaveSyncQueue,
+      syncHotelForDates,
+    ]
   );
 
-  // Automatic 00:00 WIB (Asia/Jakarta) midnight rollover watcher
+  // Automatic 00:00 WIB (Asia/Jakarta) midnight rollover watcher (NEVER triggers Google Hotels scrape)
   const wibTodayRef = useRef(wibToday);
   wibTodayRef.current = wibToday;
   const inspectorTargetRef = useRef(inspectorTarget);
@@ -689,8 +769,8 @@ export default function App() {
       const nextCheckOut = addDaysToIsoDate(latestWibToday, 1);
 
       setWibToday(latestWibToday);
-      setCheckIn(nextCheckIn);
-      setCheckOut(nextCheckOut);
+      setSelectedCheckIns((prev) => pruneSelectedDatesForRollover(prev, latestWibToday));
+      setFocusedCheckIn((prev) => (prev < latestWibToday ? nextCheckIn : prev));
       setResultsByKey((prev) => prunePastResults(prev, latestWibToday));
 
       if (inspectorTargetRef.current && inspectorTargetRef.current.checkIn < latestWibToday) {
@@ -774,12 +854,25 @@ export default function App() {
 
   const handleImportPortfolioFile = useCallback(async (file: File) => {
     try {
-      const text = await file.text();
-      const isJson =
-        file.name.toLowerCase().endsWith('.json') ||
-        text.trimStart().startsWith('[') ||
-        text.trimStart().startsWith('{');
-      const rows = isJson ? parseJsonHotels(text) : parseCsvHotels(text);
+      const lowerName = file.name.toLowerCase();
+      const isExcel = lowerName.endsWith('.xlsx') || lowerName.endsWith('.xls');
+      let rows;
+      let formatLabel: 'Excel' | 'JSON' | 'CSV' = 'CSV';
+
+      if (isExcel) {
+        const buffer = await file.arrayBuffer();
+        rows = parseExcelHotelsFromBuffer(buffer);
+        formatLabel = 'Excel';
+      } else {
+        const text = await file.text();
+        const isJson =
+          lowerName.endsWith('.json') ||
+          text.trimStart().startsWith('[') ||
+          text.trimStart().startsWith('{');
+        rows = isJson ? parseJsonHotels(text) : parseCsvHotels(text);
+        formatLabel = isJson ? 'JSON' : 'CSV';
+      }
+
       if (rows.length === 0) {
         setPortfolioFeedback('Tidak ada baris hotel valid yang ditemukan dalam file.');
         return;
@@ -809,15 +902,13 @@ export default function App() {
       }
       setCurrentPage(1);
       setPortfolioFeedback(
-        `Impor ${isJson ? 'JSON' : 'CSV'} selesai: ${data.addedCount ?? 0} hotel baru, ${
-          data.updatedCount ?? 0
-        } entityId diperbarui, ${data.skippedCount ?? 0} duplikat dilewati (Total: ${
-          nextHotels.length
-        } hotel).`
+        `Impor ${formatLabel} selesai: ${data.addedCount ?? 0} hotel baru ditambahkan, ${
+          data.skippedCount ?? 0
+        } duplikat dilewati (Total: ${nextHotels.length} hotel).`
       );
     } catch (err) {
       setPortfolioFeedback(
-        err instanceof Error ? err.message : 'Gagal mengimpor file CSV/JSON portofolio.'
+        err instanceof Error ? err.message : 'Gagal mengimpor file Excel/CSV/JSON portofolio.'
       );
     }
   }, []);
@@ -839,14 +930,385 @@ export default function App() {
     downloadTextFile(sample, 'template-import-hotel.csv', 'text/csv;charset=utf-8');
   }, []);
 
-  const handleDeleteHotel = async (hotelId: string) => {
-    setHotels((prev) => prev.filter((h) => h.id !== hotelId));
+  const handleDownloadExcelTemplate = useCallback(() => {
+    const bytes = buildExcelTemplateWorkbookBuffer();
+    downloadBinaryFile(
+      bytes,
+      'template-import-hotel.xlsx',
+      'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
+    );
+  }, []);
+
+  const clearHotelClientCaches = useCallback((hotelId: string) => {
     setResultsByKey((prev) => {
+      let changed = false;
       const next: Record<string, HotelParityResult> = {};
       for (const [k, v] of Object.entries(prev)) {
-        if (v.hotelId !== hotelId) next[k] = v;
+        if (v.hotelId === hotelId) {
+          changed = true;
+        } else {
+          next[k] = v;
+        }
       }
-      return next;
+      return changed ? next : prev;
+    });
+    setScreenshotsByKey((prev) => {
+      let changed = false;
+      const next: Record<string, HotelScreenshotResult> = {};
+      for (const [k, v] of Object.entries(prev)) {
+        if (v.hotelId === hotelId) {
+          changed = true;
+        } else {
+          next[k] = v;
+        }
+      }
+      return changed ? next : prev;
+    });
+    setScreenshotErrorByKey((prev) => {
+      const prefix = `${hotelId}::`;
+      let changed = false;
+      const next: Record<string, string> = {};
+      for (const [k, v] of Object.entries(prev)) {
+        if (k.startsWith(prefix)) {
+          changed = true;
+        } else {
+          next[k] = v;
+        }
+      }
+      return changed ? next : prev;
+    });
+  }, []);
+
+  const handleEditHotel = useCallback(
+    async (
+      hotelId: string,
+      payload: EditHotelPayload
+    ): Promise<{ ok: boolean; error?: string; cacheCleared?: boolean }> => {
+      try {
+        const res = await fetch(`/api/hotels/${encodeURIComponent(hotelId)}`, {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            name: payload.name,
+            city: payload.city,
+            entityId: payload.entityId,
+            whatsappNumber: payload.whatsappNumber,
+          }),
+        });
+        const data = (await res.json()) as {
+          hotel?: HotelPortfolioItem | null;
+          cacheCleared?: boolean;
+          cacheClearedCount?: number;
+          storageStatus?: StorageStatus;
+          error?: string;
+        };
+        if (!res.ok || !data.hotel) {
+          throw new Error(data.error || `HTTP ${res.status}`);
+        }
+
+        const updatedHotel = data.hotel;
+        setHotels((prev) => prev.map((h) => (h.id === hotelId ? updatedHotel : h)));
+
+        const nextEntityId = getHotelEntityId(updatedHotel);
+        if (nextEntityId) {
+          resolvedEntityIdsRef.current[hotelId] = nextEntityId;
+        } else {
+          delete resolvedEntityIdsRef.current[hotelId];
+        }
+
+        setFailedEntityHotelIds((prev) => {
+          if (!prev.has(hotelId)) return prev;
+          const copy = new Set(prev);
+          copy.delete(hotelId);
+          return copy;
+        });
+
+        if (data.storageStatus) {
+          setStorageStatus(data.storageStatus);
+        }
+
+        if (data.cacheCleared) {
+          clearHotelClientCaches(hotelId);
+          setPortfolioFeedback(
+            `Data "${updatedHotel.name}" diperbarui & ${
+              data.cacheClearedCount ?? 0
+            } cache harga lama otomatis dibersihkan karena Entity ID berubah.`
+          );
+        } else {
+          setPortfolioFeedback(`Detail "${updatedHotel.name}" berhasil disimpan.`);
+        }
+
+        return { ok: true, cacheCleared: Boolean(data.cacheCleared) };
+      } catch (err) {
+        const message =
+          err instanceof Error ? err.message : 'Gagal memperbarui detail hotel di database.';
+        return { ok: false, error: message };
+      }
+    },
+    [clearHotelClientCaches]
+  );
+
+  // Manual Batch Auto-Resolve Entity ID Queue (Opsi A — Zero Auto-Scrape on Load)
+  const resolveRunIdRef = useRef(0);
+  const resolvePausedRef = useRef(false);
+  const resolvePauseWaitersRef = useRef<Array<() => void>>([]);
+  const resolveCooldownUntilRef = useRef(0);
+  const entityResolveStatusRef = useRef<EntityResolveStatus>(entityResolveStatus);
+  entityResolveStatusRef.current = entityResolveStatus;
+
+  const releaseResolvePauseWaiters = useCallback(() => {
+    const waiters = resolvePauseWaitersRef.current.splice(0);
+    waiters.forEach((resolve) => resolve());
+  }, []);
+
+  const waitResolvePauseOrCooldown = useCallback(async (runId: number): Promise<boolean> => {
+    while (resolveRunIdRef.current === runId) {
+      if (resolvePausedRef.current) {
+        await new Promise<void>((resolve) => {
+          resolvePauseWaitersRef.current.push(resolve);
+        });
+        continue;
+      }
+      const now = Date.now();
+      if (resolveCooldownUntilRef.current > now) {
+        const waitMs = Math.min(1000, resolveCooldownUntilRef.current - now);
+        await new Promise((r) => setTimeout(r, waitMs));
+        continue;
+      }
+      return true;
+    }
+    return false;
+  }, []);
+
+  const unresolvedHotels = useMemo(
+    () => hotels.filter((h) => !getHotelEntityId(h)),
+    [hotels]
+  );
+
+  const handleStartBatchEntityResolve = useCallback(() => {
+    if (
+      entityResolveStatusRef.current !== 'idle' ||
+      syncStatusRef.current !== 'idle' ||
+      unresolvedHotels.length === 0
+    ) {
+      return;
+    }
+
+    const targets = unresolvedHotels.map((hotel) => ({ hotel, retry429: 0 }));
+    const runId = ++resolveRunIdRef.current;
+    resolvePausedRef.current = false;
+    resolveCooldownUntilRef.current = 0;
+    setEntityResolveStatus('running');
+
+    const total = targets.length;
+    let completed = 0;
+    let resolvedCount = 0;
+    let failedCount = 0;
+    const startedAt = Date.now();
+
+    const updateProgress = (
+      currentHotelName?: string,
+      cooldownSecondsRemaining: number | null = null
+    ) => {
+      if (resolveRunIdRef.current !== runId) return;
+      const elapsedSec = (Date.now() - startedAt) / 1000;
+      const etaSeconds =
+        completed >= 1 && total > completed && elapsedSec > 0
+          ? Math.max(1, ((total - completed) * elapsedSec) / completed)
+          : null;
+      setEntityResolveProgress({
+        completed,
+        total,
+        resolvedCount,
+        failedCount,
+        currentHotelName,
+        etaSeconds,
+        cooldownSecondsRemaining,
+      });
+    };
+
+    updateProgress(targets[0]?.hotel.name);
+
+    void (async () => {
+      const workerCount = Math.min(MAX_CLIENT_CONCURRENCY, targets.length);
+      const worker = async (workerIdx: number) => {
+        if (workerIdx > 0) {
+          await new Promise((r) => setTimeout(r, 850));
+        }
+
+        while (resolveRunIdRef.current === runId) {
+          const canContinue = await waitResolvePauseOrCooldown(runId);
+          if (!canContinue) break;
+
+          const item = targets.shift();
+          if (!item) break;
+
+          updateProgress(item.hotel.name);
+
+          let outcome: {
+            resolved: boolean;
+            entityId: string | null;
+            rateLimited: boolean;
+            hotel?: HotelPortfolioItem | null;
+            storageStatus?: StorageStatus;
+          } = {
+            resolved: false,
+            entityId: null,
+            rateLimited: false,
+          };
+
+          try {
+            const res = await fetch('/api/hotels/resolve-entity', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                hotelId: item.hotel.id,
+                hotelName: item.hotel.name,
+                city: item.hotel.city,
+              }),
+            });
+            const data = (await res.json()) as {
+              resolved?: boolean;
+              entityId?: string | null;
+              rateLimited?: boolean;
+              hotel?: HotelPortfolioItem | null;
+              storageStatus?: StorageStatus;
+            };
+            outcome = {
+              resolved: Boolean(data.resolved && data.entityId),
+              entityId: data.entityId ?? null,
+              rateLimited: res.status === 429 || Boolean(data.rateLimited),
+              hotel: data.hotel,
+              storageStatus: data.storageStatus,
+            };
+          } catch {
+            outcome = { resolved: false, entityId: null, rateLimited: false };
+          }
+
+          if (resolveRunIdRef.current !== runId) break;
+
+          if (outcome.rateLimited && item.retry429 < MAX_429_QUEUE_RETRIES) {
+            const backoffMs = compute429BackoffMs(item.retry429, 5000, 30000);
+            item.retry429 += 1;
+            targets.push(item);
+
+            const until = Date.now() + backoffMs;
+            if (until > resolveCooldownUntilRef.current) {
+              resolveCooldownUntilRef.current = until;
+            }
+            if (!resolvePausedRef.current) {
+              setEntityResolveStatus('cooldown');
+            }
+            while (
+              resolveRunIdRef.current === runId &&
+              Date.now() < resolveCooldownUntilRef.current &&
+              !resolvePausedRef.current
+            ) {
+              const remSec = Math.max(
+                1,
+                Math.ceil((resolveCooldownUntilRef.current - Date.now()) / 1000)
+              );
+              updateProgress(item.hotel.name, remSec);
+              await new Promise((r) => setTimeout(r, 500));
+            }
+            if (resolveRunIdRef.current === runId && !resolvePausedRef.current) {
+              setEntityResolveStatus('running');
+            }
+            continue;
+          }
+
+          if (outcome.storageStatus) {
+            setStorageStatus(outcome.storageStatus);
+          }
+
+          if (outcome.resolved && outcome.entityId) {
+            resolvedCount++;
+            const newId = outcome.entityId;
+            resolvedEntityIdsRef.current[item.hotel.id] = newId;
+            setHotels((prev) =>
+              prev.map((h) =>
+                h.id === item.hotel.id
+                  ? outcome.hotel ?? { ...h, entityId: newId, propertyToken: undefined }
+                  : h
+              )
+            );
+            setFailedEntityHotelIds((prev) => {
+              if (!prev.has(item.hotel.id)) return prev;
+              const copy = new Set(prev);
+              copy.delete(item.hotel.id);
+              return copy;
+            });
+          } else {
+            failedCount++;
+            setFailedEntityHotelIds((prev) => {
+              if (prev.has(item.hotel.id)) return prev;
+              const copy = new Set(prev);
+              copy.add(item.hotel.id);
+              return copy;
+            });
+          }
+
+          completed++;
+          const next = targets[0];
+          updateProgress(next?.hotel.name, null);
+
+          if (targets.length > 0 && resolveRunIdRef.current === runId) {
+            const jitterEnd = Date.now() + computeRandomJitterMs(1500, 3000);
+            while (
+              targets.length > 0 &&
+              resolveRunIdRef.current === runId &&
+              Date.now() < jitterEnd
+            ) {
+              await new Promise((r) => setTimeout(r, Math.min(250, Math.max(0, jitterEnd - Date.now()))));
+            }
+          }
+        }
+      };
+
+      await Promise.all(Array.from({ length: workerCount }, (_, idx) => worker(idx)));
+
+      if (resolveRunIdRef.current === runId) {
+        setEntityResolveStatus('idle');
+        setEntityResolveProgress(null);
+        setPortfolioFeedback(
+          `Auto-Resolve Entity ID selesai: ${resolvedCount} hotel terkunci${
+            failedCount > 0 ? `, ${failedCount} hotel ditandai Perlu Cek ID` : ''
+          }.`
+        );
+      }
+    })();
+  }, [unresolvedHotels, waitResolvePauseOrCooldown]);
+
+  const handlePauseEntityResolve = useCallback(() => {
+    if (entityResolveStatusRef.current === 'idle') return;
+    resolvePausedRef.current = true;
+    setEntityResolveStatus('paused');
+  }, []);
+
+  const handleResumeEntityResolve = useCallback(() => {
+    if (entityResolveStatusRef.current !== 'paused') return;
+    resolvePausedRef.current = false;
+    setEntityResolveStatus(resolveCooldownUntilRef.current > Date.now() ? 'cooldown' : 'running');
+    releaseResolvePauseWaiters();
+  }, [releaseResolvePauseWaiters]);
+
+  const handleCancelEntityResolve = useCallback(() => {
+    resolveRunIdRef.current += 1;
+    resolvePausedRef.current = false;
+    resolveCooldownUntilRef.current = 0;
+    releaseResolvePauseWaiters();
+    setEntityResolveStatus('idle');
+    setEntityResolveProgress(null);
+  }, [releaseResolvePauseWaiters]);
+
+  const handleDeleteHotel = async (hotelId: string) => {
+    setHotels((prev) => prev.filter((h) => h.id !== hotelId));
+    clearHotelClientCaches(hotelId);
+    setFailedEntityHotelIds((prev) => {
+      if (!prev.has(hotelId)) return prev;
+      const copy = new Set(prev);
+      copy.delete(hotelId);
+      return copy;
     });
     if (inspectorTarget?.hotelId === hotelId) {
       setInspectorTarget(null);
@@ -903,45 +1365,58 @@ export default function App() {
     }).catch(() => {});
   };
 
-  const handleChangeCheckIn = (nextCheckIn: string) => {
-    setCheckIn(nextCheckIn);
-    if (isValidIsoDate(nextCheckIn) && nextCheckIn >= checkOut) {
-      setCheckOut(addDaysToIsoDate(nextCheckIn, 1));
-    }
-  };
+  // Dynamic Date Selection Handlers (100% cache-only, ZERO auto-scrape)
+  const handleApplyPreset = useCallback(
+    (preset: Exclude<DatePresetKey, 'custom'>) => {
+      const nextDates = getPresetCheckIns(preset, wibToday);
+      setSelectedCheckIns(nextDates);
+      setFocusedCheckIn((prev) => (nextDates.includes(prev) ? prev : nextDates[0]));
+    },
+    [wibToday]
+  );
 
-  const handleSelectHorizon = (horizon: HorizonWindow) => {
-    setCheckIn(horizon.checkIn);
-    setCheckOut(horizon.checkOut);
-  };
+  const handleAddCustomDate = useCallback(
+    (candidateIso: string) => {
+      if (!isValidIsoDate(candidateIso) || candidateIso < wibToday) return;
+      setSelectedCheckIns((prev) => addSelectedDate(prev, candidateIso, wibToday));
+      setFocusedCheckIn(candidateIso);
+    },
+    [wibToday]
+  );
 
-  const handleInspectHorizonCell = (hotel: HotelPortfolioItem, horizon: HorizonWindow) => {
-    setCheckIn(horizon.checkIn);
-    setCheckOut(horizon.checkOut);
-    setInspectorTarget({
-      hotelId: hotel.id,
-      checkIn: horizon.checkIn,
-      checkOut: horizon.checkOut,
-    });
-    const key = makeResultKey(hotel.id, horizon.checkIn, horizon.checkOut);
-    if (!resultsByKey[key] && !syncingKeys[key]) {
-      void syncHotelForDates(hotel, horizon.checkIn, horizon.checkOut, false);
-    }
-  };
+  const handleRemoveDateChip = useCallback((targetIso: string) => {
+    setSelectedCheckIns((prev) => removeSelectedDate(prev, targetIso));
+  }, []);
+
+  const handleFocusWindow = useCallback((horizon: HorizonWindow) => {
+    setFocusedCheckIn(horizon.checkIn);
+  }, []);
+
+  const handleInspectHorizonCell = useCallback(
+    (hotel: HotelPortfolioItem, horizon: HorizonWindow) => {
+      setFocusedCheckIn(horizon.checkIn);
+      setInspectorTarget({
+        hotelId: hotel.id,
+        checkIn: horizon.checkIn,
+        checkOut: horizon.checkOut,
+      });
+    },
+    []
+  );
 
   const syncingHotelIds = useMemo(() => {
     const map: Record<string, boolean> = {};
     for (const hotel of pagination.pageItems) {
       const activeSyncing = syncingKeys[makeResultKey(hotel.id, checkIn, checkOut)];
-      const horizonSyncing = horizons.some(
+      const windowSyncing = activeWindows.some(
         (h) => syncingKeys[makeResultKey(hotel.id, h.checkIn, h.checkOut)]
       );
-      if (activeSyncing || horizonSyncing) {
+      if (activeSyncing || windowSyncing) {
         map[hotel.id] = true;
       }
     }
     return map;
-  }, [checkIn, checkOut, horizons, pagination.pageItems, syncingKeys]);
+  }, [activeWindows, checkIn, checkOut, pagination.pageItems, syncingKeys]);
 
   const summary = useMemo(
     () => computeParitySummary(hotels, resultsByHotelId),
@@ -954,7 +1429,9 @@ export default function App() {
   );
 
   const activeDateDisparities = useMemo<DisparitySlotItem[]>(() => {
-    const matchedHorizon = horizons.find((h) => h.checkIn === checkIn && h.checkOut === checkOut);
+    const matchedWindow = activeWindows.find(
+      (h) => h.checkIn === checkIn && h.checkOut === checkOut
+    );
     const items: DisparitySlotItem[] = [];
     for (const hotel of hotels) {
       const res = resultsByHotelId[hotel.id];
@@ -963,17 +1440,17 @@ export default function App() {
           key: makeResultKey(hotel.id, res.checkIn, res.checkOut),
           hotel,
           result: res,
-          horizonLabel: matchedHorizon?.label,
+          horizonLabel: matchedWindow?.label,
         });
       }
     }
     return items;
-  }, [checkIn, checkOut, horizons, hotels, resultsByHotelId]);
+  }, [activeWindows, checkIn, checkOut, hotels, resultsByHotelId]);
 
   const allHorizonDisparities = useMemo<DisparitySlotItem[]>(() => {
     const items: DisparitySlotItem[] = [];
     for (const hotel of hotels) {
-      for (const h of horizons) {
+      for (const h of activeWindows) {
         const key = makeResultKey(hotel.id, h.checkIn, h.checkOut);
         const res = resultsByKey[key];
         if (res?.status === 'DISPARITY') {
@@ -987,7 +1464,7 @@ export default function App() {
       }
     }
     return items;
-  }, [horizons, hotels, resultsByKey]);
+  }, [activeWindows, hotels, resultsByKey]);
 
   const selectedResultKey =
     inspectorTarget && selectedHotel
@@ -1004,10 +1481,11 @@ export default function App() {
     ? screenshotErrorByKey[selectedResultKey] ?? null
     : null;
 
+  // Panel Detail Disparity Scope: strictly aligned to the active selected dates in the table
   const selectedHotelDisparities = useMemo<DisparityReportEntry[]>(() => {
     if (!selectedHotel) return [];
     const entries: DisparityReportEntry[] = [];
-    for (const h of horizons) {
+    for (const h of activeWindows) {
       const key = makeResultKey(selectedHotel.id, h.checkIn, h.checkOut);
       const res = resultsByKey[key];
       if (res?.status === 'DISPARITY') {
@@ -1019,7 +1497,7 @@ export default function App() {
       }
     }
     return entries;
-  }, [horizons, resultsByKey, screenshotsByKey, selectedHotel]);
+  }, [activeWindows, resultsByKey, screenshotsByKey, selectedHotel]);
 
   // Strict 1-by-1 sequential on-demand screenshot capture for Panel Detail
   const handleCaptureMissingDisparityScreenshots = useCallback(
@@ -1064,14 +1542,18 @@ export default function App() {
 
         <WorkspaceToolbar
           wibToday={wibToday}
-          checkIn={checkIn}
-          checkOut={checkOut}
-          horizons={horizons}
-          onSelectHorizon={handleSelectHorizon}
-          onChangeCheckIn={handleChangeCheckIn}
-          onChangeCheckOut={setCheckOut}
+          activePreset={activePreset}
+          activeWindows={activeWindows}
+          focusedCheckIn={checkIn}
+          focusedCheckOut={checkOut}
+          onApplyPreset={handleApplyPreset}
+          onAddCustomDate={handleAddCustomDate}
+          onRemoveDateChip={handleRemoveDateChip}
+          onFocusWindow={handleFocusWindow}
           syncScope={syncScope}
           onChangeSyncScope={setSyncScope}
+          forceRefreshSync={forceRefreshSync}
+          onToggleForceRefreshSync={setForceRefreshSync}
           syncStatus={syncStatus}
           syncProgress={syncProgress}
           onStartWaveSync={handleStartWaveSync}
@@ -1081,8 +1563,12 @@ export default function App() {
           selectedCity={selectedCity}
           pageHotelCount={pagination.pageItems.length}
           cityHotelCount={cityHotels.length}
+          filteredHotelCount={filteredHotels.length}
           hotelCount={hotels.length}
-          dateError={dateError}
+          estimatedTargetHotels={syncTargetHotels.length}
+          estimatedTotalSlots={estimatedTotalSlots}
+          estimatedPendingSlots={estimatedPendingSlots}
+          estimatedSkippedFresh={estimatedSkippedFresh}
           onImportPortfolioFile={(file) => {
             void handleImportPortfolioFile(file);
           }}
@@ -1093,6 +1579,13 @@ export default function App() {
           }}
           isReloadingData={isLoadingDatabase}
           portfolioFeedback={portfolioFeedback}
+          unresolvedHotelCount={unresolvedHotels.length}
+          entityResolveStatus={entityResolveStatus}
+          entityResolveProgress={entityResolveProgress}
+          onStartBatchEntityResolve={handleStartBatchEntityResolve}
+          onPauseEntityResolve={handlePauseEntityResolve}
+          onResumeEntityResolve={handleResumeEntityResolve}
+          onCancelEntityResolve={handleCancelEntityResolve}
         />
 
         <SummaryStrip summary={summary} />
@@ -1101,7 +1594,7 @@ export default function App() {
           hotels={hotels}
           filteredHotels={filteredHotels}
           paginatedHotels={pagination.pageItems}
-          horizons={horizons}
+          horizons={activeWindows}
           activeCheckIn={checkIn}
           activeCheckOut={checkOut}
           resultsByHotelId={resultsByHotelId}
@@ -1147,7 +1640,7 @@ export default function App() {
           onSyncHotel={(hotel) => {
             void handleSyncSingleHotelAllHorizons(hotel);
           }}
-          onSelectHorizonDate={handleSelectHorizon}
+          onSelectHorizonDate={handleFocusWindow}
           onInspectHorizonCell={handleInspectHorizonCell}
           onOpenManageHotels={() => setIsManageModalOpen(true)}
           disparityScreenshotCount={activeDateDisparities.length}
@@ -1157,7 +1650,7 @@ export default function App() {
 
       <footer className="max-w-[1480px] w-full mx-auto px-4 sm:px-6 py-4 text-xs text-slate-500 flex flex-wrap items-center justify-between gap-2 border-t border-slate-200/80">
         <span>Tiket.com Account Management · Hotel Rate Parity Dashboard (Pasar Indonesia · IDR)</span>
-        <span>Klik baris hotel atau sel horizon (H0–H+30) untuk detail OTA, Force Refresh, & laporan Email / WhatsApp.</span>
+        <span>Pilih tanggal di atas lalu klik Sync Live untuk menarik tarif · Klik sel untuk detail OTA &amp; laporan.</span>
       </footer>
 
       <InspectorDrawer
@@ -1192,8 +1685,7 @@ export default function App() {
         onCaptureMissingDisparityScreenshots={handleCaptureMissingDisparityScreenshots}
         onSelectDisparityDate={(nextCheckIn, nextCheckOut) => {
           if (!selectedHotel) return;
-          setCheckIn(nextCheckIn);
-          setCheckOut(nextCheckOut);
+          setFocusedCheckIn(nextCheckIn);
           setInspectorTarget({
             hotelId: selectedHotel.id,
             checkIn: nextCheckIn,
@@ -1219,14 +1711,23 @@ export default function App() {
       <ManageHotelsModal
         isOpen={isManageModalOpen}
         hotels={hotels}
+        failedEntityHotelIds={failedEntityHotelIds}
+        entityResolveStatus={entityResolveStatus}
+        entityResolveProgress={entityResolveProgress}
+        onStartBatchEntityResolve={handleStartBatchEntityResolve}
+        onPauseEntityResolve={handlePauseEntityResolve}
+        onResumeEntityResolve={handleResumeEntityResolve}
+        onCancelEntityResolve={handleCancelEntityResolve}
         onClose={() => setIsManageModalOpen(false)}
         onAddHotels={handleAddHotels}
+        onEditHotel={handleEditHotel}
         onDeleteHotel={handleDeleteHotel}
         onResetDefaults={handleResetDefaults}
         onImportPortfolioFile={handleImportPortfolioFile}
         onExportCsv={handleExportCsv}
         onExportJson={handleExportJson}
         onDownloadCsvTemplate={handleDownloadCsvTemplate}
+        onDownloadExcelTemplate={handleDownloadExcelTemplate}
       />
     </div>
   );

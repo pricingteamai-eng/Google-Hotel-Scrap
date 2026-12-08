@@ -10,6 +10,7 @@ import {
 import type { ImportedHotelRow } from './src/utils/portfolioIo.ts';
 import {
   getBackendCacheStats,
+  resolveEntityId,
   syncHotelParityLive,
   type SyncHotelInput,
 } from './server/googleHotelsLive.ts';
@@ -208,7 +209,7 @@ async function createApp() {
     }
   });
 
-  // Update hotel metadata (e.g., whatsapp_number or entity_id) in Supabase
+  // Update hotel metadata (name, city, entity_id, whatsapp_number) in Supabase & clear stale cache if entity_id changes
   app.patch('/api/hotels/:id', async (req, res) => {
     const hotelId = req.params.id?.trim().slice(0, 120) ?? '';
     if (!hotelId) {
@@ -224,11 +225,21 @@ async function createApp() {
       whatsappNumber?: string | null;
     } = {};
 
-    if (typeof body.name === 'string' && body.name.trim().length >= 2) {
-      patch.name = body.name.trim().slice(0, 180);
+    if (body.name !== undefined) {
+      const cleanName = typeof body.name === 'string' ? body.name.trim().slice(0, 180) : '';
+      if (cleanName.length < 2) {
+        res.status(400).json({ error: 'Nama hotel minimal 2 karakter.' });
+        return;
+      }
+      patch.name = cleanName;
     }
-    if (typeof body.city === 'string' && body.city.trim().length >= 1) {
-      patch.city = body.city.trim().slice(0, 100);
+    if (body.city !== undefined) {
+      const cleanCity = typeof body.city === 'string' ? body.city.trim().slice(0, 100) : '';
+      if (cleanCity.length < 2) {
+        res.status(400).json({ error: 'Label kota minimal 2 karakter.' });
+        return;
+      }
+      patch.city = cleanCity;
     }
     if (body.entityId !== undefined || body.entity_id !== undefined) {
       const rawEntity =
@@ -242,7 +253,7 @@ async function createApp() {
       } else {
         const extracted = extractEntityIdFromInput(rawEntity.trim());
         if (!extracted || !ENTITY_ID_REGEX.test(extracted)) {
-          res.status(400).json({ error: 'Format entityId tidak valid.' });
+          res.status(400).json({ error: 'Format Entity ID atau link Google Hotels tidak valid.' });
           return;
         }
         patch.entityId = extracted;
@@ -260,10 +271,73 @@ async function createApp() {
 
     try {
       const updated = await parityStore.updateHotelFields(hotelId, patch);
+      if (!updated.hotel) {
+        res.status(404).json({ error: 'Hotel tidak ditemukan.' });
+        return;
+      }
       res.json(updated);
     } catch (err) {
       const message = err instanceof Error ? err.message : 'Gagal memperbarui hotel di database.';
       res.status(500).json({ error: message });
+    }
+  });
+
+  // Manual batch single-item Entity ID resolver (Indonesian local signals + Rate-Limit Guard + Supabase writeback)
+  app.post('/api/hotels/resolve-entity', async (req, res) => {
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    const hotelId = typeof body.hotelId === 'string' ? body.hotelId.trim().slice(0, 120) : '';
+    const hotelName = typeof body.hotelName === 'string' ? body.hotelName.trim().slice(0, 180) : '';
+    const city = typeof body.city === 'string' ? body.city.trim().slice(0, 100) : '';
+
+    if (!hotelId || hotelName.length < 2) {
+      res.status(400).json({ error: 'hotelId dan hotelName minimal 2 karakter wajib diisi.' });
+      return;
+    }
+
+    try {
+      const resolvedEntity = await resolveEntityId(hotelName, city || 'Indonesia');
+      if (!resolvedEntity) {
+        res.json({
+          hotelId,
+          entityId: null,
+          resolved: false,
+          rateLimited: false,
+          storageStatus: parityStore.getStorageStatus(),
+          error: 'Entity ID belum ditemukan di Google Hotels.',
+        });
+        return;
+      }
+
+      const persisted = await parityStore.persistResolvedEntityId(hotelId, resolvedEntity);
+      res.json({
+        hotelId,
+        entityId: resolvedEntity,
+        resolved: true,
+        rateLimited: false,
+        hotel: persisted?.hotel ?? null,
+        storageStatus: persisted?.storageStatus ?? parityStore.getStorageStatus(),
+      });
+    } catch (err) {
+      const message = err instanceof Error ? err.message : 'Gagal mencari Entity ID.';
+      if (message.includes('HTTP_429')) {
+        res.status(429).json({
+          hotelId,
+          entityId: null,
+          resolved: false,
+          rateLimited: true,
+          storageStatus: parityStore.getStorageStatus(),
+          error: 'Google Hotels membatasi permintaan sementara (HTTP 429).',
+        });
+        return;
+      }
+      res.json({
+        hotelId,
+        entityId: null,
+        resolved: false,
+        rateLimited: false,
+        storageStatus: parityStore.getStorageStatus(),
+        error: message,
+      });
     }
   });
 

@@ -211,6 +211,41 @@ async function renderLiveRateSheetPng(
   };
 }
 
+export const JAKARTA_GEOLOCATION = {
+  latitude: -6.2088,
+  longitude: 106.8456,
+} as const;
+
+export const INDONESIA_SCREENSHOT_HEADERS: Record<string, string> = {
+  'Accept-Language': 'id-ID,id;q=0.9',
+};
+
+export function buildIndonesiaBrowserContextOptions() {
+  return {
+    locale: 'id-ID',
+    timezoneId: 'Asia/Jakarta',
+    geolocation: { ...JAKARTA_GEOLOCATION },
+    permissions: ['geolocation'] as string[],
+    extraHTTPHeaders: { ...INDONESIA_SCREENSHOT_HEADERS },
+    viewport: { width: 1280, height: 1020 },
+    deviceScaleFactor: 1.5,
+    userAgent:
+      'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+  };
+}
+
+export function ensureIndonesiaGoogleHotelsUrl(rawUrl: string): string {
+  try {
+    const parsed = new URL(rawUrl);
+    parsed.searchParams.set('hl', 'id');
+    parsed.searchParams.set('gl', 'id');
+    parsed.searchParams.set('curr', 'IDR');
+    return parsed.toString();
+  } catch {
+    return rawUrl;
+  }
+}
+
 export async function captureGoogleHotelsScreenshot(
   input: SyncHotelInput
 ): Promise<HotelScreenshotResult> {
@@ -242,33 +277,20 @@ export async function captureGoogleHotelsScreenshot(
     }
   }
 
-  let googleHotelsUrl = buildGoogleHotelsEvidenceUrl(
-    hotelName,
-    city,
-    checkIn,
-    checkOut,
-    entityId
+  let googleHotelsUrl = ensureIndonesiaGoogleHotelsUrl(
+    buildGoogleHotelsEvidenceUrl(hotelName, city, checkIn, checkOut, entityId)
   );
 
   const captureOutput = await screenshotLimiter.run(async () => {
     const browser = await getOrLaunchBrowser();
-    const context = await browser.newContext({
-      locale: 'id-ID',
-      timezoneId: 'Asia/Jakarta',
-      viewport: { width: 1280, height: 1020 },
-      deviceScaleFactor: 1.5,
-      userAgent:
-        'Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:133.0) Gecko/20100101 Firefox/133.0',
-    });
+    const context = await browser.newContext(buildIndonesiaBrowserContextOptions());
 
     try {
       const page = await context.newPage();
       await page.addInitScript(() => {
         Object.defineProperty(navigator, 'webdriver', { get: () => undefined });
       });
-      await page.setExtraHTTPHeaders({
-        'Accept-Language': 'id-ID,id;q=0.9,en-US;q=0.8,en;q=0.7',
-      });
+      await page.setExtraHTTPHeaders(INDONESIA_SCREENSHOT_HEADERS);
 
       let browserBlockedOrEmpty = false;
       try {

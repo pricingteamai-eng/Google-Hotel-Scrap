@@ -1,4 +1,5 @@
 import type {
+  DatePresetKey,
   HotelParityResult,
   HotelPortfolioItem,
   OtaRate,
@@ -110,31 +111,132 @@ export function getDefaultDateRange(now = new Date()): { checkIn: string; checkO
   return { checkIn, checkOut };
 }
 
+export const KEY_DATE_OFFSETS = [0, 1, 2, 7, 14, 30] as const;
+
+function formatShortDateIndonesian(isoDate: string): string {
+  const match = isoDate.match(/^(\d{4})-(\d{2})-(\d{2})$/);
+  if (!match) return isoDate;
+  const utcDate = new Date(Date.UTC(Number(match[1]), Number(match[2]) - 1, Number(match[3])));
+  return new Intl.DateTimeFormat('id-ID', {
+    day: 'numeric',
+    month: 'short',
+    timeZone: 'UTC',
+  }).format(utcDate);
+}
+
 export function getHorizonWindows(nowOrBaseIso: Date | string = new Date()): HorizonWindow[] {
   const baseIso =
     typeof nowOrBaseIso === 'string' && isValidIsoDate(nowOrBaseIso)
       ? nowOrBaseIso
       : getJakartaDateString(nowOrBaseIso instanceof Date ? nowOrBaseIso : new Date());
 
-  const shortFmt = new Intl.DateTimeFormat('id-ID', {
-    day: 'numeric',
-    month: 'short',
-    timeZone: 'UTC',
-  });
-
   return HORIZON_OFFSETS.map((offset) => {
     const checkIn = addDaysToIsoDate(baseIso, offset);
     const checkOut = addDaysToIsoDate(baseIso, offset + 1);
-    const [y, m, d] = checkIn.split('-').map(Number);
-    const utcDate = new Date(Date.UTC(y, m - 1, d));
     return {
       offset,
       label: offset === 0 ? 'H0' : `H+${offset}`,
       checkIn,
       checkOut,
-      shortDate: shortFmt.format(utcDate),
+      shortDate: formatShortDateIndonesian(checkIn),
     };
   });
+}
+
+export function buildHorizonWindowForDate(
+  checkInIso: string,
+  baseWibIso = getJakartaDateString()
+): HorizonWindow {
+  const offset = getHorizonOffset(checkInIso, baseWibIso);
+  return {
+    offset,
+    label: offset === 0 ? 'H0' : `H+${offset}`,
+    checkIn: checkInIso,
+    checkOut: addDaysToIsoDate(checkInIso, 1),
+    shortDate: formatShortDateIndonesian(checkInIso),
+  };
+}
+
+export function getPresetCheckIns(
+  preset: Exclude<DatePresetKey, 'custom'>,
+  baseWibIso = getJakartaDateString()
+): string[] {
+  const safeBase = isValidIsoDate(baseWibIso) ? baseWibIso : getJakartaDateString();
+  if (preset === 'h0') {
+    return [safeBase];
+  }
+  if (preset === 'key_dates') {
+    return KEY_DATE_OFFSETS.map((offset) => addDaysToIsoDate(safeBase, offset));
+  }
+  return HORIZON_OFFSETS.map((offset) => addDaysToIsoDate(safeBase, offset));
+}
+
+export function detectDatePreset(
+  selectedCheckIns: string[],
+  baseWibIso = getJakartaDateString()
+): DatePresetKey {
+  const sorted = Array.from(new Set(selectedCheckIns.filter(isValidIsoDate))).sort();
+  const matches = (target: string[]) =>
+    sorted.length === target.length && sorted.every((val, idx) => val === target[idx]);
+
+  if (matches(getPresetCheckIns('h0', baseWibIso))) return 'h0';
+  if (matches(getPresetCheckIns('key_dates', baseWibIso))) return 'key_dates';
+  if (matches(getPresetCheckIns('all_31', baseWibIso))) return 'all_31';
+  return 'custom';
+}
+
+export function addSelectedDate(
+  selectedCheckIns: string[],
+  candidateDate: string,
+  minWibIso = getJakartaDateString()
+): string[] {
+  const validExisting = selectedCheckIns.filter(
+    (d) => isValidIsoDate(d) && d >= minWibIso
+  );
+  if (!isValidIsoDate(candidateDate) || candidateDate < minWibIso) {
+    return Array.from(new Set(validExisting)).sort();
+  }
+  return Array.from(new Set([...validExisting, candidateDate])).sort();
+}
+
+export function removeSelectedDate(selectedCheckIns: string[], targetDate: string): string[] {
+  const unique = Array.from(new Set(selectedCheckIns.filter(isValidIsoDate))).sort();
+  if (unique.length <= 1) return unique;
+  const filtered = unique.filter((d) => d !== targetDate);
+  return filtered.length > 0 ? filtered : unique;
+}
+
+export function pruneSelectedDatesForRollover(
+  selectedCheckIns: string[],
+  newWibToday: string
+): string[] {
+  const kept = Array.from(
+    new Set(selectedCheckIns.filter((d) => isValidIsoDate(d) && d >= newWibToday))
+  ).sort();
+  return kept.length > 0 ? kept : getPresetCheckIns('key_dates', newWibToday);
+}
+
+export function buildSelectedDateWindows(
+  selectedCheckIns: string[],
+  baseWibIso = getJakartaDateString()
+): HorizonWindow[] {
+  const safeBase = isValidIsoDate(baseWibIso) ? baseWibIso : getJakartaDateString();
+  const normalized = Array.from(
+    new Set(selectedCheckIns.filter((d) => isValidIsoDate(d) && d >= safeBase))
+  ).sort();
+  const effective = normalized.length > 0 ? normalized : [safeBase];
+  return effective.map((ci) => buildHorizonWindowForDate(ci, safeBase));
+}
+
+export function resolveFocusedCheckIn(
+  currentFocused: string,
+  activeWindows: HorizonWindow[]
+): string {
+  if (activeWindows.length === 0) return currentFocused;
+  if (activeWindows.some((w) => w.checkIn === currentFocused)) {
+    return currentFocused;
+  }
+  return activeWindows[0].checkIn;
 }
 
 export function prunePastResults(

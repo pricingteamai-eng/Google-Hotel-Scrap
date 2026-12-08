@@ -21,21 +21,23 @@ const MAX_CONCURRENT_REQUESTS = 2;
 const REQUEST_TIMEOUT_MS = 12000;
 const MAX_429_RETRIES_PER_CALL = 2;
 
-const BROWSER_HEADERS: Record<string, string> = {
+export const INDONESIA_ACCEPT_LANGUAGE = 'id-ID,id;q=0.9,en-US;q=0.8,en;q=0.7';
+
+export const BROWSER_HEADERS: Record<string, string> = {
   'User-Agent':
-    'Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:133.0) Gecko/20100101 Firefox/133.0',
+    'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
   Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
-  'Accept-Language': 'id-ID,id;q=0.9,en-US;q=0.8,en;q=0.7',
+  'Accept-Language': INDONESIA_ACCEPT_LANGUAGE,
   'Cache-Control': 'no-cache',
   Pragma: 'no-cache',
   'Upgrade-Insecure-Requests': '1',
 };
 
-const FALLBACK_BROWSER_HEADERS: Record<string, string> = {
+export const FALLBACK_BROWSER_HEADERS: Record<string, string> = {
   'User-Agent':
-    'Mozilla/5.0 (Macintosh; Intel Mac OS X 14_7_1) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.1 Safari/605.1.15',
+    'Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:133.0) Gecko/20100101 Firefox/133.0',
   Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
-  'Accept-Language': 'id-ID,id;q=0.9,en-US;q=0.8,en;q=0.7',
+  'Accept-Language': INDONESIA_ACCEPT_LANGUAGE,
 };
 
 export class ConcurrencyLimiter {
@@ -232,6 +234,22 @@ export function buildGoogleTravelTsParam(checkIn: string, checkOut: string): str
   return tsBytes.toString('base64url');
 }
 
+export function buildIndonesiaResolveQuery(hotelName: string, city: string): string {
+  const baseQuery = `${hotelName.trim()} ${city.trim()}`.replace(/\s+/g, ' ').trim();
+  if (!baseQuery) return 'Indonesia';
+  return /\bindonesia\b/i.test(baseQuery) ? baseQuery : `${baseQuery} Indonesia`;
+}
+
+export function buildIndonesiaResolveSearchUrl(hotelName: string, city: string): string {
+  const searchParams = new URLSearchParams({
+    q: buildIndonesiaResolveQuery(hotelName, city),
+    hl: 'id',
+    gl: 'id',
+    curr: 'IDR',
+  });
+  return `https://www.google.com/travel/search?${searchParams.toString()}`;
+}
+
 export function buildGoogleHotelsEvidenceUrl(
   hotelName: string,
   city: string,
@@ -253,13 +271,7 @@ export function buildGoogleHotelsEvidenceUrl(
     return `https://www.google.com/travel/hotels/entity/${encodeURIComponent(cleanEntityId)}/prices?${params.toString()}`;
   }
 
-  const searchParams = new URLSearchParams({
-    q: `${hotelName} ${city}`.trim(),
-    gl: 'id',
-    hl: 'id',
-    curr: 'IDR',
-  });
-  return `https://www.google.com/travel/search?${searchParams.toString()}`;
+  return buildIndonesiaResolveSearchUrl(hotelName, city);
 }
 
 function mergeOtaRates(primary: OtaRate[], fallback: OtaRate[]): OtaRate[] {
@@ -323,8 +335,7 @@ export async function resolvePropertyToken(hotelName: string, city: string): Pro
   }
 
   const resolvePromise = (async () => {
-    const query = `${hotelName} ${city}`.trim();
-    const url = `https://www.google.com/travel/search?q=${encodeURIComponent(query)}&gl=id&hl=id&curr=IDR`;
+    const url = buildIndonesiaResolveSearchUrl(hotelName, city);
 
     for (let attempt = 0; attempt < 2; attempt++) {
       const response = await fetchWith429Backoff(url, (retryIdx) => ({
