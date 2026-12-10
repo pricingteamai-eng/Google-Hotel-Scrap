@@ -1,23 +1,33 @@
-import { memo, useEffect, useRef } from 'react';
+import { memo, useEffect, useRef, useState } from 'react';
 import {
   AlertTriangle,
+  ArrowUpDown,
   Camera,
   CheckCircle2,
+  ChevronDown,
   ChevronLeft,
   ChevronRight,
   CircleSlash,
   Equal,
+  ListFilter,
   MapPin,
   RefreshCw,
+  RotateCcw,
   Search,
   X,
 } from 'lucide-react';
 import type {
+  ColumnFilterState,
   HotelParityResult,
   HotelPortfolioItem,
+  MatrixSortState,
   PageSizeOption,
   ParityStatus,
 } from '../types/parity.ts';
+import {
+  countActiveColumnFiltersAndSort,
+  type CompetitorOtaOption,
+} from '../utils/matrixSortFilter.ts';
 import {
   formatCompactIDR,
   formatGapPercent,
@@ -27,6 +37,7 @@ import {
   type CityCountItem,
   type HorizonWindow,
 } from '../utils/parity.ts';
+import { MatrixHeaderMenu, type ActiveHeaderMenu } from './MatrixHeaderMenu.tsx';
 
 export type ParityFilter = 'ALL' | 'DISPARITY' | 'WIN' | 'SOLD_OUT';
 
@@ -48,6 +59,9 @@ interface ParityMatrixTableProps {
   onlyDisparityHotels: boolean;
   disparityHotelsCount: number;
   searchQuery: string;
+  sortState: MatrixSortState;
+  columnFilters: ColumnFilterState;
+  availableCompetitorOtas: CompetitorOtaOption[];
   currentPage: number;
   totalPages: number;
   pageSize: PageSizeOption;
@@ -57,6 +71,11 @@ interface ParityMatrixTableProps {
   onChangeCity: (city: string) => void;
   onToggleOnlyDisparity: () => void;
   onChangeSearch: (query: string) => void;
+  onChangeSort: (nextSort: MatrixSortState) => void;
+  onChangeColumnFilters: (
+    updater: (prev: ColumnFilterState) => ColumnFilterState
+  ) => void;
+  onResetColumnFiltersAndSort: () => void;
   onChangePage: (page: number) => void;
   onChangePageSize: (size: PageSizeOption) => void;
   onSelectHotel: (hotelId: string) => void;
@@ -139,6 +158,7 @@ function formatSyncTime(iso?: string): string | null {
 interface ParityMatrixRowProps {
   hotel: HotelPortfolioItem;
   horizons: HorizonWindow[];
+  showSpacerCol: boolean;
   activeCheckIn: string;
   activeCheckOut: string;
   result?: HotelParityResult;
@@ -154,6 +174,7 @@ interface ParityMatrixRowProps {
 const ParityMatrixRow = memo(function ParityMatrixRow({
   hotel,
   horizons,
+  showSpacerCol,
   activeCheckIn,
   activeCheckOut,
   result,
@@ -177,9 +198,9 @@ const ParityMatrixRow = memo(function ParityMatrixRow({
         isSelected ? 'bg-[#EEF6FF]' : 'hover:bg-slate-50'
       }`}
     >
-      {/* Frozen Col 1 (lg: left-0, w-202px): Nama Hotel + Badge Kota + Entity ID */}
+      {/* Frozen Col 1 (lg: left-0, w-196px): Nama Hotel + Badge Kota + Entity ID */}
       <td
-        className={`py-2 px-2.5 align-middle min-w-[180px] lg:w-[202px] lg:min-w-[202px] lg:max-w-[202px] lg:sticky lg:left-0 lg:z-20 lg:shadow-[inset_-1px_0_0_0_rgba(226,232,240,0.85)] transition-colors ${stickyRowBg}`}
+        className={`py-2 px-2.5 align-middle min-w-[180px] lg:w-[196px] lg:min-w-[196px] lg:max-w-[196px] lg:sticky lg:left-0 lg:z-20 lg:shadow-[inset_-1px_0_0_0_rgba(226,232,240,0.85)] transition-colors ${stickyRowBg}`}
       >
         <div
           title={hotel.name}
@@ -204,9 +225,9 @@ const ParityMatrixRow = memo(function ParityMatrixRow({
         )}
       </td>
 
-      {/* Frozen Col 2 (lg: left-202px, w-114px): Kompetitor Termurah */}
+      {/* Frozen Col 2 (lg: left-196px, w-122px): Kompetitor Termurah */}
       <td
-        className={`py-2 px-2 text-right align-middle whitespace-nowrap min-w-[110px] lg:w-[114px] lg:min-w-[114px] lg:max-w-[114px] lg:sticky lg:left-[202px] lg:z-20 lg:shadow-[inset_-1px_0_0_0_rgba(226,232,240,0.85)] transition-colors ${stickyRowBg}`}
+        className={`py-2 px-3 text-right align-middle whitespace-nowrap min-w-[116px] lg:w-[122px] lg:min-w-[122px] lg:max-w-[122px] lg:sticky lg:left-[196px] lg:z-20 lg:shadow-[inset_-1px_0_0_0_rgba(226,232,240,0.85)] transition-colors ${stickyRowBg}`}
       >
         {isSyncing && !result ? (
           <div className="flex flex-col items-end gap-1">
@@ -230,9 +251,9 @@ const ParityMatrixRow = memo(function ParityMatrixRow({
         )}
       </td>
 
-      {/* Frozen Col 3 (lg: left-316px, w-128px): Gap (Rp & %) + Info Harga Tiket.com */}
+      {/* Frozen Col 3 (lg: left-318px, w-136px): Gap (Rp & %) + Info Harga Tiket.com */}
       <td
-        className={`py-2 px-2 text-right align-middle whitespace-nowrap min-w-[122px] lg:w-[128px] lg:min-w-[128px] lg:max-w-[128px] lg:sticky lg:left-[316px] lg:z-20 lg:shadow-[inset_-1px_0_0_0_rgba(226,232,240,0.85)] transition-colors ${stickyRowBg}`}
+        className={`py-2 px-3 text-right align-middle whitespace-nowrap min-w-[128px] lg:w-[136px] lg:min-w-[136px] lg:max-w-[136px] lg:sticky lg:left-[318px] lg:z-20 lg:shadow-[inset_-1px_0_0_0_rgba(226,232,240,0.85)] transition-colors ${stickyRowBg}`}
       >
         {isSyncing && !result ? (
           <div className="flex flex-col items-end gap-1">
@@ -281,9 +302,9 @@ const ParityMatrixRow = memo(function ParityMatrixRow({
         )}
       </td>
 
-      {/* Frozen Col 4 (lg: left-444px, w-104px): Status + Right Divider & Shadow */}
+      {/* Frozen Col 4 (lg: left-454px, w-106px): Status + Right Divider & Shadow */}
       <td
-        className={`py-2 px-2 align-middle whitespace-nowrap min-w-[96px] lg:w-[104px] lg:min-w-[104px] lg:max-w-[104px] lg:sticky lg:left-[444px] lg:z-20 lg:shadow-[inset_-1px_0_0_0_rgba(203,213,225,1),6px_0_12px_-4px_rgba(15,23,42,0.12)] transition-colors ${stickyRowBg}`}
+        className={`py-2 px-2.5 align-middle whitespace-nowrap min-w-[98px] lg:w-[106px] lg:min-w-[106px] lg:max-w-[106px] lg:sticky lg:left-[454px] lg:z-20 lg:shadow-[inset_-1px_0_0_0_rgba(203,213,225,1),6px_0_12px_-4px_rgba(15,23,42,0.12)] transition-colors ${stickyRowBg}`}
       >
         {isSyncing && !result ? (
           <span className="text-[11px] text-slate-500 whitespace-nowrap">Menarik...</span>
@@ -385,6 +406,9 @@ const ParityMatrixRow = memo(function ParityMatrixRow({
         );
       })}
 
+      {/* Trailing flexible spacer column on desktop when <= 6 dates so H0 stays tidy beside Status */}
+      {showSpacerCol && <td aria-hidden="true" className="hidden lg:table-cell p-0" />}
+
       {/* Aksi (lg: sticky right-0) */}
       <td
         className={`py-2 px-2.5 text-right align-middle whitespace-nowrap lg:w-[132px] lg:min-w-[132px] lg:max-w-[132px] lg:sticky lg:right-0 lg:z-20 lg:shadow-[inset_1px_0_0_0_rgba(226,232,240,1),-6px_0_12px_-4px_rgba(15,23,42,0.08)] transition-colors ${stickyRowBg}`}
@@ -437,6 +461,9 @@ export function ParityMatrixTable({
   onlyDisparityHotels,
   disparityHotelsCount,
   searchQuery,
+  sortState,
+  columnFilters,
+  availableCompetitorOtas,
   currentPage,
   totalPages,
   pageSize,
@@ -446,6 +473,9 @@ export function ParityMatrixTable({
   onChangeCity,
   onToggleOnlyDisparity,
   onChangeSearch,
+  onChangeSort,
+  onChangeColumnFilters,
+  onResetColumnFiltersAndSort,
   onChangePage,
   onChangePageSize,
   onSelectHotel,
@@ -457,6 +487,48 @@ export function ParityMatrixTable({
   onOpenDisparityScreenshots,
 }: ParityMatrixTableProps) {
   const tableScrollRef = useRef<HTMLDivElement | null>(null);
+  const [activeHeaderMenu, setActiveHeaderMenu] = useState<ActiveHeaderMenu | null>(null);
+
+  const showSpacerCol = horizons.length <= 6;
+  const activeColFilterSortCount = countActiveColumnFiltersAndSort(columnFilters, sortState);
+
+  const isNameMenuActive =
+    sortState.field === 'name_asc' ||
+    sortState.field === 'name_desc' ||
+    columnFilters.entityStatus !== 'ALL';
+  const isCompetitorMenuActive =
+    sortState.field === 'comp_asc' ||
+    sortState.field === 'comp_desc' ||
+    columnFilters.competitorOta !== 'ALL';
+  const isGapMenuActive =
+    sortState.field === 'gap_amt_desc' ||
+    sortState.field === 'gap_amt_asc' ||
+    sortState.field === 'gap_pct_desc' ||
+    sortState.field === 'gap_pct_asc' ||
+    sortState.field === 'tiket_asc' ||
+    sortState.field === 'tiket_desc';
+  const isStatusMenuActive =
+    sortState.field === 'status_priority' || columnFilters.columnStatus !== 'ALL';
+
+  const isSameMenuTarget = (a: ActiveHeaderMenu | null, b: ActiveHeaderMenu): boolean => {
+    if (!a || a.kind !== b.kind) return false;
+    if (a.kind === 'date' && b.kind === 'date') {
+      return a.horizon.checkIn === b.horizon.checkIn;
+    }
+    return true;
+  };
+
+  const toggleHeaderMenu = (nextMenu: ActiveHeaderMenu) => {
+    setActiveHeaderMenu((prev) => (isSameMenuTarget(prev, nextMenu) ? null : nextMenu));
+  };
+
+  useEffect(() => {
+    const container = tableScrollRef.current;
+    if (!container || !activeHeaderMenu) return;
+    const handleScroll = () => setActiveHeaderMenu(null);
+    container.addEventListener('scroll', handleScroll, { passive: true });
+    return () => container.removeEventListener('scroll', handleScroll);
+  }, [activeHeaderMenu]);
 
   useEffect(() => {
     const container = tableScrollRef.current;
@@ -473,7 +545,7 @@ export function ParityMatrixTable({
     if (th) {
       const isDesktopFreeze = typeof window !== 'undefined' && window.innerWidth >= 1024;
       if (isDesktopFreeze) {
-        const frozenLeftWidth = 548;
+        const frozenLeftWidth = 560;
         const frozenRightWidth = 132;
         const scrollViewportWidth = Math.max(
           160,
@@ -686,6 +758,7 @@ export function ParityMatrixTable({
               onChangeCity('ALL');
               if (onlyDisparityHotels) onToggleOnlyDisparity();
               onChangeSearch('');
+              onResetColumnFiltersAndSort();
             }}
             className="mt-4 px-4 py-2 text-xs font-semibold text-[#0064D2] bg-[#EEF6FF] hover:bg-[#DCEBFF] rounded-lg transition-colors cursor-pointer"
           >
@@ -700,61 +773,191 @@ export function ParityMatrixTable({
                 <tr className="border-b border-slate-200 bg-slate-50 text-[11px] font-semibold text-slate-600">
                   <th
                     scope="col"
-                    className="py-2.5 px-2.5 min-w-[180px] lg:w-[202px] lg:min-w-[202px] lg:max-w-[202px] lg:sticky lg:left-0 lg:z-30 bg-slate-50 lg:shadow-[inset_-1px_0_0_0_rgba(226,232,240,0.85)]"
+                    className="py-2.5 px-2.5 min-w-[180px] lg:w-[196px] lg:min-w-[196px] lg:max-w-[196px] lg:sticky lg:left-0 lg:z-30 bg-slate-50 lg:shadow-[inset_-1px_0_0_0_rgba(226,232,240,0.85)]"
                   >
-                    Nama Hotel
+                    <div className="flex items-center justify-between gap-1.5">
+                      <span>Nama Hotel</span>
+                      <button
+                        type="button"
+                        onClick={(e) =>
+                          toggleHeaderMenu({ kind: 'name', triggerEl: e.currentTarget })
+                        }
+                        aria-label="Filter dan urutkan Nama Hotel"
+                        aria-haspopup="menu"
+                        aria-expanded={activeHeaderMenu?.kind === 'name'}
+                        title="Urutkan & Filter Entity ID"
+                        className={`p-1 rounded border transition-colors shrink-0 cursor-pointer ${
+                          isNameMenuActive || activeHeaderMenu?.kind === 'name'
+                            ? 'bg-[#EEF6FF] text-[#0064D2] border-[#BFD9FF]'
+                            : 'bg-white/70 text-slate-400 border-transparent hover:text-slate-700 hover:border-slate-200'
+                        }`}
+                      >
+                        <ListFilter className="w-3.5 h-3.5" aria-hidden="true" />
+                      </button>
+                    </div>
                   </th>
+
                   <th
                     scope="col"
-                    className="py-2.5 px-2 text-right leading-tight min-w-[110px] lg:w-[114px] lg:min-w-[114px] lg:max-w-[114px] lg:sticky lg:left-[202px] lg:z-30 bg-slate-50 lg:shadow-[inset_-1px_0_0_0_rgba(226,232,240,0.85)]"
+                    className="py-2.5 px-3 text-right leading-tight min-w-[116px] lg:w-[122px] lg:min-w-[122px] lg:max-w-[122px] lg:sticky lg:left-[196px] lg:z-30 bg-slate-50 lg:shadow-[inset_-1px_0_0_0_rgba(226,232,240,0.85)]"
                   >
-                    Kompetitor Termurah
+                    <div className="flex items-center justify-end gap-1.5">
+                      <span>Kompetitor Termurah</span>
+                      <button
+                        type="button"
+                        onClick={(e) =>
+                          toggleHeaderMenu({ kind: 'competitor', triggerEl: e.currentTarget })
+                        }
+                        aria-label="Filter dan urutkan Kompetitor Termurah"
+                        aria-haspopup="menu"
+                        aria-expanded={activeHeaderMenu?.kind === 'competitor'}
+                        title="Urutkan Harga & Filter OTA Kompetitor"
+                        className={`p-1 rounded border transition-colors shrink-0 cursor-pointer ${
+                          isCompetitorMenuActive || activeHeaderMenu?.kind === 'competitor'
+                            ? 'bg-[#EEF6FF] text-[#0064D2] border-[#BFD9FF]'
+                            : 'bg-white/70 text-slate-400 border-transparent hover:text-slate-700 hover:border-slate-200'
+                        }`}
+                      >
+                        <ListFilter className="w-3.5 h-3.5" aria-hidden="true" />
+                      </button>
+                    </div>
                   </th>
+
                   <th
                     scope="col"
-                    className="py-2.5 px-2 text-right leading-tight min-w-[122px] lg:w-[128px] lg:min-w-[128px] lg:max-w-[128px] lg:sticky lg:left-[316px] lg:z-30 bg-slate-50 lg:shadow-[inset_-1px_0_0_0_rgba(226,232,240,0.85)]"
+                    className="py-2.5 px-3 text-right leading-tight min-w-[128px] lg:w-[136px] lg:min-w-[136px] lg:max-w-[136px] lg:sticky lg:left-[318px] lg:z-30 bg-slate-50 lg:shadow-[inset_-1px_0_0_0_rgba(226,232,240,0.85)]"
                   >
-                    <div>Gap (Rp & %)</div>
-                    <div className="text-[9.5px] font-medium text-slate-400">vs Harga Tiket</div>
+                    <div className="flex items-center justify-end gap-1.5">
+                      <div className="min-w-0">
+                        <div>Gap (Rp & %)</div>
+                        <div className="text-[9.5px] font-medium text-slate-400">vs Harga Tiket</div>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={(e) =>
+                          toggleHeaderMenu({ kind: 'gap', triggerEl: e.currentTarget })
+                        }
+                        aria-label="Urutkan Gap dan Harga Tiket"
+                        aria-haspopup="menu"
+                        aria-expanded={activeHeaderMenu?.kind === 'gap'}
+                        title="Urutkan Gap Rp/%, atau Harga Tiket"
+                        className={`p-1 rounded border transition-colors shrink-0 cursor-pointer ${
+                          isGapMenuActive || activeHeaderMenu?.kind === 'gap'
+                            ? 'bg-[#EEF6FF] text-[#0064D2] border-[#BFD9FF]'
+                            : 'bg-white/70 text-slate-400 border-transparent hover:text-slate-700 hover:border-slate-200'
+                        }`}
+                      >
+                        <ArrowUpDown className="w-3.5 h-3.5" aria-hidden="true" />
+                      </button>
+                    </div>
                   </th>
+
                   <th
                     scope="col"
-                    className="py-2.5 px-2 whitespace-nowrap min-w-[96px] lg:w-[104px] lg:min-w-[104px] lg:max-w-[104px] lg:sticky lg:left-[444px] lg:z-30 bg-slate-50 lg:shadow-[inset_-1px_0_0_0_rgba(203,213,225,1),6px_0_12px_-4px_rgba(15,23,42,0.12)]"
+                    className="py-2.5 px-2.5 whitespace-nowrap min-w-[98px] lg:w-[106px] lg:min-w-[106px] lg:max-w-[106px] lg:sticky lg:left-[454px] lg:z-30 bg-slate-50 lg:shadow-[inset_-1px_0_0_0_rgba(203,213,225,1),6px_0_12px_-4px_rgba(15,23,42,0.12)]"
                   >
-                    Status
+                    <div className="flex items-center justify-between gap-1">
+                      <span>Status</span>
+                      <button
+                        type="button"
+                        onClick={(e) =>
+                          toggleHeaderMenu({ kind: 'status', triggerEl: e.currentTarget })
+                        }
+                        aria-label="Filter dan urutkan Status"
+                        aria-haspopup="menu"
+                        aria-expanded={activeHeaderMenu?.kind === 'status'}
+                        title="Urutkan Prioritas & Filter Status"
+                        className={`p-1 rounded border transition-colors shrink-0 cursor-pointer ${
+                          isStatusMenuActive || activeHeaderMenu?.kind === 'status'
+                            ? 'bg-[#EEF6FF] text-[#0064D2] border-[#BFD9FF]'
+                            : 'bg-white/70 text-slate-400 border-transparent hover:text-slate-700 hover:border-slate-200'
+                        }`}
+                      >
+                        <ListFilter className="w-3.5 h-3.5" aria-hidden="true" />
+                      </button>
+                    </div>
                   </th>
+
                   {horizons.map((horizon) => {
                     const isActiveDate =
                       horizon.checkIn === activeCheckIn && horizon.checkOut === activeCheckOut;
+                    const isDateMenuOpen =
+                      activeHeaderMenu?.kind === 'date' &&
+                      activeHeaderMenu.horizon.checkIn === horizon.checkIn;
+                    const isDateFilteredOrSorted =
+                      columnFilters.disparityCheckIns.includes(horizon.checkIn) ||
+                      ((sortState.field === 'date_gap_desc' ||
+                        sortState.field === 'date_tiket_asc') &&
+                        sortState.checkIn === horizon.checkIn);
+
                     return (
                       <th
                         key={horizon.checkIn}
                         data-horizon-col={horizon.checkIn}
                         scope="col"
-                        className="py-1.5 px-1 text-center w-[78px] min-w-[78px] whitespace-nowrap"
+                        className="py-1.5 px-1 text-center w-[96px] min-w-[96px] lg:w-[98px] lg:min-w-[98px] whitespace-nowrap"
                       >
-                        <button
-                          type="button"
-                          onClick={() => onSelectHorizonDate(horizon)}
-                          title={`Fokuskan ringkasan kiri ke ${horizon.checkIn} – ${horizon.checkOut}`}
-                          className={`mx-auto block w-full max-w-[148px] py-1 px-1.5 rounded-md transition-colors cursor-pointer ${
+                        <div
+                          className={`mx-auto flex items-stretch w-full max-w-[148px] rounded-md border transition-colors overflow-hidden ${
                             isActiveDate
-                              ? 'bg-[#0064D2] text-white'
-                              : 'hover:bg-slate-200/60 text-slate-700'
+                              ? 'bg-[#0064D2] text-white border-[#0064D2]'
+                              : isDateFilteredOrSorted
+                              ? 'bg-[#EEF6FF] text-[#004BA0] border-[#BFD9FF]'
+                              : 'bg-transparent text-slate-700 border-transparent hover:bg-slate-200/60'
                           }`}
                         >
-                          <div className="text-[11px] font-bold leading-tight">{horizon.label}</div>
-                          <div
-                            className={`text-[9.5px] font-medium tabular-nums ${
-                              isActiveDate ? 'text-white/85' : 'text-slate-500'
+                          <button
+                            type="button"
+                            onClick={() => onSelectHorizonDate(horizon)}
+                            title={`Fokuskan ringkasan kiri ke ${horizon.checkIn} – ${horizon.checkOut}`}
+                            className="flex-1 min-w-0 py-1 pl-1.5 pr-1 text-left cursor-pointer"
+                          >
+                            <div className="text-[11px] font-bold leading-tight truncate">
+                              {horizon.label}
+                            </div>
+                            <div
+                              className={`text-[9.5px] font-medium tabular-nums truncate ${
+                                isActiveDate
+                                  ? 'text-white/85'
+                                  : isDateFilteredOrSorted
+                                  ? 'text-[#0064D2]'
+                                  : 'text-slate-500'
+                              }`}
+                            >
+                              {horizon.shortDate}
+                            </div>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              toggleHeaderMenu({
+                                kind: 'date',
+                                horizon,
+                                triggerEl: e.currentTarget,
+                              });
+                            }}
+                            aria-label={`Opsi urutkan dan filter ${horizon.label} (${horizon.shortDate})`}
+                            aria-haspopup="menu"
+                            aria-expanded={isDateMenuOpen}
+                            title={`Urutkan / filter tanggal ${horizon.shortDate}`}
+                            className={`px-1 flex items-center justify-center border-l transition-colors shrink-0 cursor-pointer ${
+                              isActiveDate
+                                ? 'border-white/25 text-white/90 hover:bg-white/15'
+                                : isDateFilteredOrSorted || isDateMenuOpen
+                                ? 'border-[#BFD9FF] bg-[#DCEBFF]/70 text-[#0064D2]'
+                                : 'border-slate-200/80 text-slate-400 hover:text-slate-700 hover:bg-slate-200/70'
                             }`}
                           >
-                            {horizon.shortDate}
-                          </div>
-                        </button>
+                            <ChevronDown className="w-3 h-3" aria-hidden="true" />
+                          </button>
+                        </div>
                       </th>
                     );
                   })}
+
+                  {showSpacerCol && <th aria-hidden="true" className="hidden lg:table-cell p-0" />}
+
                   <th
                     scope="col"
                     className="py-2.5 px-2.5 text-right whitespace-nowrap lg:w-[132px] lg:min-w-[132px] lg:max-w-[132px] lg:sticky lg:right-0 lg:z-30 bg-slate-50 lg:shadow-[inset_1px_0_0_0_rgba(226,232,240,1),-6px_0_12px_-4px_rgba(15,23,42,0.08)]"
@@ -769,6 +972,7 @@ export function ParityMatrixTable({
                     key={hotel.id}
                     hotel={hotel}
                     horizons={horizons}
+                    showSpacerCol={showSpacerCol}
                     activeCheckIn={activeCheckIn}
                     activeCheckOut={activeCheckOut}
                     result={resultsByHotelId[hotel.id]}
@@ -785,6 +989,17 @@ export function ParityMatrixTable({
             </table>
           </div>
 
+          {/* Portal Dropdown Menu for Column Header Sort/Filter */}
+          <MatrixHeaderMenu
+            activeMenu={activeHeaderMenu}
+            sortState={sortState}
+            columnFilters={columnFilters}
+            availableOtas={availableCompetitorOtas}
+            onClose={() => setActiveHeaderMenu(null)}
+            onChangeSort={onChangeSort}
+            onChangeColumnFilters={onChangeColumnFilters}
+          />
+
           {/* Pagination Footer */}
           <div className="px-4 sm:px-5 py-3 border-t border-slate-200 bg-slate-50/60 flex flex-wrap items-center justify-between gap-3 text-xs text-slate-600">
             <div className="flex flex-wrap items-center gap-3">
@@ -792,6 +1007,17 @@ export function ParityMatrixTable({
                 Menampilkan <span className="font-semibold text-slate-900">{startIndex + 1}–{endIndex}</span> dari{' '}
                 <span className="font-semibold text-slate-900">{filteredHotels.length}</span> hotel
               </span>
+
+              {activeColFilterSortCount > 0 && (
+                <button
+                  type="button"
+                  onClick={onResetColumnFiltersAndSort}
+                  className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-semibold text-[#0064D2] bg-[#EEF6FF] hover:bg-[#DCEBFF] rounded-md transition-colors cursor-pointer"
+                >
+                  <RotateCcw className="w-3 h-3" aria-hidden="true" />
+                  <span>Reset Urutan/Filter Kolom ({activeColFilterSortCount})</span>
+                </button>
+              )}
 
               <div className="flex items-center gap-1.5">
                 <label htmlFor="table-page-size" className="text-slate-500">

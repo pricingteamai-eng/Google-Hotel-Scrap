@@ -8,6 +8,39 @@ export type SyncEngineStatus = 'idle' | 'running' | 'paused' | 'cooldown';
 
 export type EntityResolveStatus = 'idle' | 'running' | 'paused' | 'cooldown';
 
+export type EntityStatusFilter = 'ALL' | 'LOCKED' | 'UNRESOLVED';
+
+export type ColumnStatusFilter = 'ALL' | ParityStatus | 'NOT_SYNCED';
+
+export type MatrixSortField =
+  | 'none'
+  | 'name_asc'
+  | 'name_desc'
+  | 'comp_asc'
+  | 'comp_desc'
+  | 'gap_amt_desc'
+  | 'gap_amt_asc'
+  | 'gap_pct_desc'
+  | 'gap_pct_asc'
+  | 'tiket_asc'
+  | 'tiket_desc'
+  | 'status_priority'
+  | 'date_gap_desc'
+  | 'date_tiket_asc';
+
+export interface MatrixSortState {
+  field: MatrixSortField;
+  checkIn?: string;
+  checkOut?: string;
+}
+
+export interface ColumnFilterState {
+  entityStatus: EntityStatusFilter;
+  competitorOta: string;
+  columnStatus: ColumnStatusFilter;
+  disparityCheckIns: string[];
+}
+
 export interface EntityResolveProgress {
   completed: number;
   total: number;

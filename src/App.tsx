@@ -14,6 +14,7 @@ import {
   type WaveSyncProgress,
 } from './components/WorkspaceToolbar.tsx';
 import type {
+  ColumnFilterState,
   DashboardSnapshotResponse,
   DatePresetKey,
   EntityResolveProgress,
@@ -21,11 +22,19 @@ import type {
   HotelParityResult,
   HotelPortfolioItem,
   HotelScreenshotResult,
+  MatrixSortState,
   PageSizeOption,
   StorageStatus,
   SyncEngineStatus,
   SyncScope,
 } from './types/parity.ts';
+import {
+  applyColumnFilters,
+  DEFAULT_COLUMN_FILTERS,
+  DEFAULT_MATRIX_SORT,
+  extractAvailableCompetitorOtas,
+  sortMatrixHotels,
+} from './utils/matrixSortFilter.ts';
 import {
   addDaysToIsoDate,
   addSelectedDate,
@@ -116,11 +125,13 @@ export default function App() {
   const [syncingKeys, setSyncingKeys] = useState<Record<string, boolean>>({});
   const [portfolioFeedback, setPortfolioFeedback] = useState<string | null>(null);
 
-  // Filters & Pagination State
+  // Filters, Column Sort & Pagination State
   const [activeFilter, setActiveFilter] = useState<ParityFilter>('ALL');
   const [selectedCity, setSelectedCity] = useState<string>('ALL');
   const [onlyDisparityHotels, setOnlyDisparityHotels] = useState<boolean>(false);
   const [searchQuery, setSearchQuery] = useState('');
+  const [matrixSortState, setMatrixSortState] = useState<MatrixSortState>(DEFAULT_MATRIX_SORT);
+  const [columnFilters, setColumnFilters] = useState<ColumnFilterState>(DEFAULT_COLUMN_FILTERS);
   const [pageSize, setPageSize] = useState<PageSizeOption>(25);
   const [currentPage, setCurrentPage] = useState<number>(1);
 
@@ -650,27 +661,67 @@ export default function App() {
     return hotels.filter((h) => h.city.trim().toLowerCase() === lower);
   }, [hotels, selectedCity]);
 
-  const filteredHotels = useMemo(
-    () =>
-      filterHotelsPortfolio({
-        hotels,
-        resultsByHotelId,
-        anyHorizonDisparityHotelIds,
-        activeStatusFilter: activeFilter,
-        selectedCity,
-        searchQuery,
-        onlyDisparityToggle: onlyDisparityHotels,
-      }),
-    [
-      activeFilter,
-      anyHorizonDisparityHotelIds,
-      hotels,
-      onlyDisparityHotels,
-      resultsByHotelId,
-      searchQuery,
-      selectedCity,
-    ]
+  // Prune date-specific column filter/sort when active date windows change
+  useEffect(() => {
+    const activeSet = new Set(activeWindows.map((w) => w.checkIn));
+    setColumnFilters((prev) => {
+      if (prev.disparityCheckIns.length === 0) return prev;
+      const nextDates = prev.disparityCheckIns.filter((d) => activeSet.has(d));
+      return nextDates.length === prev.disparityCheckIns.length
+        ? prev
+        : { ...prev, disparityCheckIns: nextDates };
+    });
+    setMatrixSortState((prev) => {
+      if (
+        (prev.field === 'date_gap_desc' || prev.field === 'date_tiket_asc') &&
+        prev.checkIn &&
+        !activeSet.has(prev.checkIn)
+      ) {
+        return DEFAULT_MATRIX_SORT;
+      }
+      return prev;
+    });
+  }, [activeWindows]);
+
+  const availableCompetitorOtas = useMemo(
+    () => extractAvailableCompetitorOtas(hotels, resultsByHotelId),
+    [hotels, resultsByHotelId]
   );
+
+  const filteredHotels = useMemo(() => {
+    const baseFiltered = filterHotelsPortfolio({
+      hotels,
+      resultsByHotelId,
+      anyHorizonDisparityHotelIds,
+      activeStatusFilter: activeFilter,
+      selectedCity,
+      searchQuery,
+      onlyDisparityToggle: onlyDisparityHotels,
+    });
+    const columnFiltered = applyColumnFilters({
+      hotels: baseFiltered,
+      resultsByHotelId,
+      resultsByKey,
+      columnFilters,
+    });
+    return sortMatrixHotels({
+      hotels: columnFiltered,
+      resultsByHotelId,
+      resultsByKey,
+      sortState: matrixSortState,
+    });
+  }, [
+    activeFilter,
+    anyHorizonDisparityHotelIds,
+    columnFilters,
+    hotels,
+    matrixSortState,
+    onlyDisparityHotels,
+    resultsByHotelId,
+    resultsByKey,
+    searchQuery,
+    selectedCity,
+  ]);
 
   const pagination = useMemo(
     () => paginateList(filteredHotels, currentPage, pageSize),
@@ -1608,6 +1659,9 @@ export default function App() {
           onlyDisparityHotels={onlyDisparityHotels}
           disparityHotelsCount={anyHorizonDisparityHotelIds.size}
           searchQuery={searchQuery}
+          sortState={matrixSortState}
+          columnFilters={columnFilters}
+          availableCompetitorOtas={availableCompetitorOtas}
           currentPage={pagination.currentPage}
           totalPages={pagination.totalPages}
           pageSize={pageSize}
@@ -1627,6 +1681,19 @@ export default function App() {
           }}
           onChangeSearch={(q) => {
             setSearchQuery(q);
+            setCurrentPage(1);
+          }}
+          onChangeSort={(nextSort) => {
+            setMatrixSortState(nextSort);
+            setCurrentPage(1);
+          }}
+          onChangeColumnFilters={(updater) => {
+            setColumnFilters((prev) => updater(prev));
+            setCurrentPage(1);
+          }}
+          onResetColumnFiltersAndSort={() => {
+            setColumnFilters(DEFAULT_COLUMN_FILTERS);
+            setMatrixSortState(DEFAULT_MATRIX_SORT);
             setCurrentPage(1);
           }}
           onChangePage={setCurrentPage}
